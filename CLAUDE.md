@@ -37,3 +37,19 @@ the repository root. The sandbox image is the shared
 `ghcr.io/toon-protocol/sandcastle-agent`; this repo has no Dockerfile for it.
 `close-linked-issues.yml` is identical in every factory repo. Its source is
 `templates/factory/` in `toon-protocol/toon-meta`, so change it there first.
+
+## The blob canister
+
+`canister/` is its own Cargo workspace (own lockfile), built to wasm and tested under PocketIC
+(`docs/adr/0004-the-blob-app-can-keep-its-bytes-in-a-canister.md`).
+
+**Hard rule: local network only.** An agent runs the canister only against PocketIC or another
+local network. It never holds a controller key or an identity for mainnet, and never buys or
+sends cycles. No test touches mainnet.
+
+**The second job.** The factory's gate reads only the `gate` job, which has no Internet Computer
+tooling, so it cannot see the canister. A change to the canister, or to the backing that calls it,
+must pass the `canister` job of `.github/workflows/ci.yml` before its PR is opened. Run its steps
+yourself: `scripts/fetch-pocket-ic.sh` (pinned, hash-checked), then in `canister/`
+`cargo build --target wasm32-unknown-unknown --release -p blob-canister` and
+`POCKET_IC_BIN=<that path> cargo test --workspace --locked`.

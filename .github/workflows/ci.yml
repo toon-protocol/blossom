@@ -24,6 +24,23 @@ jobs:
       # The bundle files: compose, connector.toml and the Caddyfile.
       - run: cargo test --locked --test deploy_guard
 
+  # The blob canister: built to wasm and tested under PocketIC. Kept apart from `gate`, which the
+  # factory runs in its Docker sandbox and which must need no Internet Computer tooling.
+  canister:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: canister
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo fmt --all --check
+      - run: cargo build --locked --target wasm32-unknown-unknown --release -p blob-canister
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The server binary is pinned and its sha256 is checked before it runs.
+      - run: echo "POCKET_IC_BIN=$(../scripts/fetch-pocket-ic.sh)" >> "$GITHUB_ENV"
+      - run: cargo test --workspace --locked
+
   # The image is built once and both suites run against that same image, which `publish` then pushes.
   image:
     runs-on: ubuntu-latest

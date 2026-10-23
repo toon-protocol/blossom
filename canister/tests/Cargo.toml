@@ -1,0 +1,19 @@
+[package]
+name = "blob-canister-tests"
+description = "Installs the blob canister's wasm under PocketIC and calls it through its Candid interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+candid = "0.10"
+pocket-ic = "16.1"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+
+[lints]
+workspace = true

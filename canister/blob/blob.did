@@ -1,0 +1,20 @@
+// The blob canister. It holds bytes named by sha256 and one opaque record per holding, and knows
+// no rule about retention, price or acceptance. Every method, queries included, is refused
+// (the call is rejected) for any caller but the identity permitted at install.
+type KeepError = variant {
+  // The bytes do not hash to the name given.
+  HashMismatch;
+  // The hash is not 32 bytes.
+  BadHash;
+  // The holding key or the record is over its size limit.
+  TooLarge;
+};
+
+service : (permitted : principal) -> {
+  // Checks the bytes hash to `hash`, stores them if absent and sets the record for (hash, holding_key).
+  keep : (hash : blob, bytes : blob, holding_key : text, holding_record : blob) -> (variant { Ok; Err : KeepError });
+  // The bytes held under `hash`, if any.
+  fetch : (hash : blob) -> (opt blob) query;
+  // Removes the record for (hash, holding_key), and the bytes if it was the last. True if a record was removed.
+  end : (hash : blob, holding_key : text) -> (bool);
+}

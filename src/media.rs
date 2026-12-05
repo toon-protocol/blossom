@@ -16,10 +16,10 @@ use image::codecs::webp::WebPEncoder;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
 use crate::acceptance::Candidate;
-use crate::error::{ApiError, read_body};
+use crate::error::ApiError;
 use crate::hash::BlobHash;
-use crate::paid_write::{Mismatch, Opened};
-use crate::state::SharedState;
+use crate::payment::Payment;
+use crate::state::{SharedState, now};
 
 /// JPEG output quality.
 const JPEG_QUALITY: u8 = 85;
@@ -105,13 +105,15 @@ pub async fn media(
     request: Request,
 ) -> Result<Response, ApiError> {
     let (parts, body) = request.into_parts();
-    let opened = Opened::open(&state, &parts.headers, "media")?.with_claim(&parts.headers)?;
-    let at = opened.at();
+    let at = now();
 
-    let read_limit = usize::try_from(state.config.max_blob_bytes).unwrap_or(usize::MAX);
-    let input = read_body(body, read_limit).await?;
-    let input_hash = BlobHash::of(&input);
-    opened.match_hash(&input_hash, Mismatch::BadRequest)?;
+    let payment = Payment::from_headers(&parts.headers)?;
+    let crate::upload::AuthorizedBody {
+        authorization,
+        bytes: input,
+        hash: input_hash,
+    } = crate::upload::authorized_body(&state.config, &parts.headers, body, at, Some("media"))
+        .await?;
     let format = Format::sniff(&input)?;
 
     // Refuse what the acceptance check would refuse before spending any work on the image.
@@ -134,11 +136,13 @@ pub async fn media(
         .map_err(|_| ApiError::TooSlow)?
         .map_err(ApiError::internal)??;
 
-    opened
-        .accept(
-            &state,
-            Bytes::from(optimized.bytes),
-            optimized.content_type.to_owned(),
-        )
-        .await
+    let hash = BlobHash::of(&optimized.bytes);
+    let blob = crate::keeping::PaidBlob {
+        hash,
+        bytes: Bytes::from(optimized.bytes),
+        content_type: optimized.content_type.to_owned(),
+        owner: authorization.owner().to_owned(),
+        payment,
+    };
+    crate::upload::accept_and_hold(&state, blob, at).await
 }

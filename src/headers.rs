@@ -6,7 +6,6 @@ use axum::http::HeaderMap;
 
 use crate::error::ApiError;
 use crate::hash::BlobHash;
-use crate::payment::Payment;
 
 /// The content type a client states in header `name`; `application/octet-stream` when it states
 /// none. The preflight and the paid upload read it the same way, so they check the same type.
@@ -35,22 +34,4 @@ pub fn claimed_hash(headers: &HeaderMap) -> Result<Option<BlobHash>, ApiError> {
                 .ok_or_else(|| ApiError::BadRequest("X-SHA-256 is not a sha256 hash".into()))
         })
         .transpose()
-}
-
-/// The connector's payment statement (`X-TOON-Payer` / `-Amount` / `-Chain`).
-///
-/// # Errors
-/// [`ApiError::PaymentStatement`] when a header is missing, empty or malformed.
-pub fn payment_statement(headers: &HeaderMap) -> Result<Payment, ApiError> {
-    let text = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .ok_or(ApiError::PaymentStatement)
-    };
-    Payment::from_statement(
-        text("x-toon-payer")?,
-        text("x-toon-amount")?,
-        text("x-toon-chain")?,
-    )
 }

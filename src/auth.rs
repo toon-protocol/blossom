@@ -127,37 +127,37 @@ impl Authorization {
     }
 }
 
-/// Verifies the `Authorization` header in `headers` for the action `verb`: the one place a route
-/// reads it.
+/// Verifies the `Authorization` header in `headers` at time `now` for this server's domain: the
+/// one place a route reads it. `verb` is the action, `upload` when `None`.
 ///
 /// # Errors
 /// As [`Authorization::verify_for`].
 pub(crate) fn authorize(
     headers: &axum::http::HeaderMap,
     now: u64,
-    domain: &str,
-    verb: &str,
+    config: &crate::config::Config,
+    verb: Option<&str>,
 ) -> Result<Authorization, ApiError> {
-    Authorization::verify_for(
-        headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()),
-        now,
-        domain,
-        verb,
-    )
+    let header = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let domain = config.domain();
+    match verb {
+        Some(verb) => Authorization::verify_for(header, now, &domain, verb),
+        None => Authorization::verify(header, now, &domain),
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use k256::schnorr::signature::hazmat::PrehashSigner;
     use k256::schnorr::{Signature, SigningKey};
     use sha2::{Digest, Sha256};
 
-    const NOW: u64 = 1_000_000;
+    pub(crate) const NOW: u64 = 1_000_000;
 
-    fn header(kind: u16, tags: &[[&str; 2]], created_at: u64, tamper: bool) -> String {
+    pub(crate) fn header(kind: u16, tags: &[[&str; 2]], created_at: u64, tamper: bool) -> String {
         let key = SigningKey::from_bytes(&[7u8; 32]).unwrap();
         let pubkey = hex::encode(key.verifying_key().to_bytes());
         let tags: Vec<Vec<String>> = tags
@@ -177,10 +177,55 @@ mod tests {
         format!("Nostr {}", STANDARD.encode(event.to_string()))
     }
 
-    const X: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+    pub(crate) const X: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
-    fn good_tags() -> [[&'static str; 2]; 3] {
+    pub(crate) fn good_tags() -> [[&'static str; 2]; 3] {
         [["t", "upload"], ["x", X], ["expiration", "2000000"]]
+    }
+
+    /// A good authorization header carrying `tags`, signed a second before [`NOW`].
+    pub(crate) fn signed(tags: &[[&str; 2]]) -> String {
+        header(AUTH_KIND, tags, NOW - 1, false)
+    }
+
+    /// A config whose domain is `blobs.test`.
+    pub(crate) fn config() -> crate::config::Config {
+        use clap::Parser;
+        crate::config::Config::parse_from(["blossom", "--public-url", "https://blobs.test"])
+    }
+
+    fn headers(authorization: Option<&str>) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        if let Some(value) = authorization {
+            headers.insert(axum::http::header::AUTHORIZATION, value.parse().unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn authorize_reads_the_header_for_this_domain_and_verb() {
+        let h = signed(&good_tags());
+        assert!(authorize(&headers(Some(&h)), NOW, &config(), None).is_ok());
+        assert!(authorize(&headers(Some(&h)), NOW, &config(), Some("upload")).is_ok());
+        assert!(authorize(&headers(Some(&h)), NOW, &config(), Some("delete")).is_err());
+    }
+
+    #[test]
+    fn authorize_refuses_a_missing_header() {
+        assert!(matches!(
+            authorize(&headers(None), NOW, &config(), None),
+            Err(ApiError::Unauthorized(_))
+        ));
+    }
+
+    #[test]
+    fn authorize_refuses_another_servers_domain() {
+        let mut tags = good_tags().to_vec();
+        tags.push(["server", "other.test"]);
+        assert!(matches!(
+            authorize(&headers(Some(&signed(&tags))), NOW, &config(), None),
+            Err(ApiError::Unauthorized(_))
+        ));
     }
 
     #[test]

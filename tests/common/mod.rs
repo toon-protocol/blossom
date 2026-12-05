@@ -20,6 +20,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -45,6 +47,8 @@ pub struct App {
     storage: Option<tempfile::TempDir>,
     // In canister mode, the canister the app keeps its blobs in; handed over like `storage`.
     canister: Option<Canister>,
+    // Every line the app has written to its log (stderr) so far.
+    log: Arc<Mutex<Vec<String>>>,
 }
 
 impl App {
@@ -61,6 +65,34 @@ impl App {
     /// The app with exactly `settings` as its limits (and no storage cap unless they give one).
     pub fn start_with(settings: &[&str]) -> Self {
         Self::spawn(3600, 3600, settings)
+    }
+
+    /// An app with a short retention period and sweep interval, and exactly `settings`.
+    pub fn start_short_with(retention_secs: u32, sweep_secs: u32, settings: &[&str]) -> Self {
+        Self::spawn(retention_secs, sweep_secs, settings)
+    }
+
+    /// The lines the app has logged so far.
+    pub fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+
+    /// The index of the first line logged at or after line `from` that `matches`, waiting up to
+    /// 30 s for it.
+    pub fn wait_for_log(&self, from: usize, matches: impl Fn(&str) -> bool) -> usize {
+        let started = Instant::now();
+        loop {
+            let found = self.log().iter().skip(from).position(|line| matches(line));
+            if let Some(found) = found {
+                return from + found;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "no matching line logged; the log was:\n{}",
+                self.log().join("\n")
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// A `HEAD /upload` on the public port, with the headers a client would send.
@@ -148,8 +180,19 @@ impl App {
             .args(["--retention-secs", &retention_secs.to_string()])
             .args(["--sweep-interval-secs", &sweep_secs.to_string()])
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let collected = Arc::clone(&log);
+        std::thread::spawn(move || {
+            for line in stderr.lines().map_while(Result::ok) {
+                // Echoed so a failing test still shows what the app logged.
+                eprintln!("{line}");
+                collected.lock().unwrap().push(line);
+            }
+        });
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let mut address = |prefix: &str| {
             let line = lines.next().unwrap().unwrap();
@@ -165,6 +208,7 @@ impl App {
             storage: Some(storage),
             canister,
             launch,
+            log,
         }
     }
 

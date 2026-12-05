@@ -20,6 +20,10 @@ const DEFAULT_MEDIA_DEADLINE_MS: u64 = 5_000;
 /// keeping) still fits inside the shortest packet deadline a client sets (10 s, less 1 s a hop).
 pub const DEFAULT_CANISTER_WRITE_DEADLINE_MS: u64 = 3_000;
 
+/// Below this cycles balance the canister backing logs a warning: 5 T cycles, about $7 at the
+/// rate measured on 2026-12-04. Set it to cover the time it takes you to notice and top up.
+pub const DEFAULT_CYCLES_WARNING_LEVEL: u128 = 5_000_000_000_000;
+
 /// Where the blob app keeps blob bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum BackingKind {
@@ -128,6 +132,12 @@ pub struct Config {
           default_value_t = DEFAULT_CANISTER_WRITE_DEADLINE_MS,
           value_parser = clap::value_parser!(u64).range(1..))]
     pub canister_write_deadline_ms: u64,
+
+    /// The cycles balance below which the canister backing logs a warning, read at startup and on
+    /// every sweep. The blob app never sends cycles: topping up is the operator's, by hand.
+    #[arg(long, env = "TOON_BLOB_CYCLES_WARNING_LEVEL",
+          default_value_t = DEFAULT_CYCLES_WARNING_LEVEL)]
+    pub cycles_warning_level: u128,
 }
 
 impl Config {

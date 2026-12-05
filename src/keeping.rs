@@ -73,6 +73,14 @@ impl<B: Backing> Keeping<B> {
         })
     }
 
+    /// What the backing holds now, and on the canister backing its cycles balance.
+    ///
+    /// # Errors
+    /// Fails if the backing cannot be read.
+    pub fn status(&self) -> Result<crate::backing::BackingStatus, BackingError> {
+        self.backing.status()
+    }
+
     fn writing(&self) -> std::sync::MutexGuard<'_, ()> {
         self.write_lock
             .lock()

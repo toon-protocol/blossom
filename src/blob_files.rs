@@ -74,6 +74,7 @@ impl BlobFiles {
         let mut status = crate::backing::BackingStatus {
             bytes_held: 0,
             blob_count: 0,
+            cycles: None,
         };
         for prefix in fs::read_dir(&self.blobs)? {
             for blob in fs::read_dir(prefix?.path())? {

@@ -1,6 +1,6 @@
 //! Blob metadata, holdings and kept reports, in SQLite.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -242,14 +242,19 @@ impl Holdings {
         })
     }
 
-    /// Makes the holdings exactly `records`, each a live holding: holdings missing are added,
-    /// holdings not among them are ended, and ones that differ are corrected, with each blob's
-    /// size, type and upload time taken from its records. Blobs left with no holding are for the
-    /// collection the caller runs next.
+    /// Makes the holdings exactly `records`, each a live holding, but for the blobs in `leave`,
+    /// whose holdings stay as they are: holdings missing are added, holdings not among them are
+    /// ended, and ones that differ are corrected, with each blob's size, type and upload time
+    /// taken from its records. Blobs left with no holding are for the collection the caller runs
+    /// next. `records` names no blob in `leave`.
     ///
     /// # Errors
     /// Fails on a database error; nothing is changed then.
-    pub fn reconcile(&self, records: &[(BlobHash, HoldingRecord)]) -> rusqlite::Result<Reconciled> {
+    pub fn reconcile(
+        &self,
+        records: &[(BlobHash, HoldingRecord)],
+        leave: &HashSet<BlobHash>,
+    ) -> rusqlite::Result<Reconciled> {
         let mut db = self.db();
         let tx = db.transaction()?;
         let mut held: HashMap<(String, String), Facts> = HashMap::new();
@@ -274,7 +279,10 @@ impl Holdings {
                 ))
             })?;
             for row in rows {
-                let (key, value) = row?;
+                let (key, value): ((String, String), Facts) = row?;
+                if BlobHash::parse(&key.0).is_some_and(|hash| leave.contains(&hash)) {
+                    continue;
+                }
                 held.insert(key, value);
             }
         }

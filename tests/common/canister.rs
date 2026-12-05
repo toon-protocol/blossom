@@ -27,6 +27,15 @@ pub fn canister_mode() -> bool {
     }
 }
 
+/// Whether the suite runs on the canister backing; says so when it does not. A canister-only test
+/// returns at once when this is false.
+pub fn canister_only() -> bool {
+    if !canister_mode() {
+        eprintln!("canister backing only: set BLOSSOM_TEST_BACKING=canister");
+    }
+    canister_mode()
+}
+
 /// One blob canister on its own local `PocketIC` instance, reachable over HTTP like a network, and
 /// the identity file of the one caller it permits.
 pub struct Canister {

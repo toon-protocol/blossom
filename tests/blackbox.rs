@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{App, OPEN_CAP, Signer, now, random_blob, sha256_hex, status};
+use common::{App, OPEN_CAP, Signer, listed, now, random_blob, sha256_hex, status};
 use image::ImageEncoder;
 use reqwest::blocking::Response;
 
@@ -30,12 +30,7 @@ fn put_blob(
     body: &[u8],
     content_type: &str,
 ) -> (serde_json::Value, u64) {
-    let response = app
-        .upload(body)
-        .header("authorization", signer.upload_authorization(body))
-        .header("content-type", content_type)
-        .send()
-        .unwrap();
+    let response = app.upload_as(signer, body, content_type);
     assert!(matches!(status(&response), 200 | 201));
     let sunset = sunset_secs(&response);
     (response.json().unwrap(), sunset)
@@ -536,12 +531,6 @@ fn delete(app: &App, hash: &str, authorization: Option<String>) -> Response {
 
 fn delete_authorization(signer: &Signer, hash: &str) -> String {
     signer.authorization("delete", hash, now() - 10, now() + 600)
-}
-
-fn listed(app: &App, pubkey: &str) -> Vec<serde_json::Value> {
-    let response = app.read(&format!("list/{pubkey}")).send().unwrap();
-    assert_eq!(status(&response), 200);
-    response.json().unwrap()
 }
 
 #[test]

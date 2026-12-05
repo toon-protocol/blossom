@@ -9,11 +9,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::parse();
     let write_listener = TcpListener::bind(config.write_addr).await?;
     let public_listener = TcpListener::bind(config.public_addr).await?;
+
+    // Startup may wait on the backing, which blocks: off the runtime's workers. The ports are
+    // announced only once it is done, so nothing reaches a half-started app.
+    let state = tokio::task::spawn_blocking(move || {
+        let state = AppState::open(config).map_err(|e| e.to_string())?;
+        state
+            .keeping
+            .take_down(blossom::state::now())
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(state)
+    })
+    .await??;
     println!("write port listening on {}", write_listener.local_addr()?);
     println!("public port listening on {}", public_listener.local_addr()?);
-
-    let state = AppState::open(config)?;
-    state.keeping.take_down(blossom::state::now())?;
     let sweeper = sweep::run(
         state.clone(),
         std::time::Duration::from_secs(state.config.sweep_interval_secs),

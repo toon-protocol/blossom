@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::acceptance::Policy;
+use crate::backing::canister::CanisterBacking;
+use crate::backing::{Backing, DiskBacking};
 use crate::config::Config;
 use crate::keeping::Keeping;
 
@@ -10,7 +12,7 @@ use crate::keeping::Keeping;
 pub struct AppState {
     pub config: Config,
     /// The blobs, holdings and takedowns the app keeps, behind one interface.
-    pub keeping: Keeping,
+    pub keeping: Keeping<Box<dyn Backing>>,
     /// The origins a mirror may fetch from without the mirror guard.
     pub mirror_origins: HashSet<String>,
 }
@@ -18,12 +20,30 @@ pub struct AppState {
 pub type SharedState = Arc<AppState>;
 
 impl AppState {
+    /// Opens the backing the settings choose. It may block on the runtime, so call it off the
+    /// runtime's worker threads (from `spawn_blocking`).
+    ///
     /// # Errors
-    /// Fails if the storage directory or the holdings database cannot be opened.
+    /// Fails on a setting that is wrong or missing, or if the storage directory, the holdings
+    /// database or the backing cannot be opened.
     pub fn open(config: Config) -> Result<SharedState, Box<dyn std::error::Error>> {
         let mirror_origins = config.mirror_origins()?;
-        let keeping = Keeping::open(
+        let backing: Box<dyn Backing> = match config.canister()? {
+            None => Box::new(DiskBacking::open(&config.storage_dir)?),
+            Some(settings) => {
+                let backing =
+                    CanisterBacking::connect(&settings, tokio::runtime::Handle::current())?;
+                eprintln!(
+                    "keeping blobs in canister {} as {}",
+                    settings.canister_id,
+                    backing.client().caller()?
+                );
+                Box::new(backing)
+            }
+        };
+        let keeping = Keeping::with_backing(
             &config.storage_dir,
+            backing,
             Policy::new(
                 config.max_blob_bytes,
                 config.allowed_content_types.as_deref(),

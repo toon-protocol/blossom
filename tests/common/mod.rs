@@ -6,8 +6,13 @@
 //! is held to every test the binary is.
 //! The harness acts as the connector on the write port (it writes the payment statement itself)
 //! and as a Blossom client on the public port.
+//!
+//! Set `BLOSSOM_TEST_BACKING=canister` to run the same suite on the canister backing: every app
+//! the suite starts then gets its own blob canister on a local `PocketIC` (see [`canister`]).
 
 #![allow(dead_code)]
+
+pub mod canister;
 
 use std::io::{BufRead, BufReader};
 use std::ops::{Deref, DerefMut};
@@ -23,6 +28,8 @@ use k256::schnorr::signature::hazmat::PrehashSigner;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use sha2::{Digest, Sha256};
 
+pub use canister::{Canister, canister_mode};
+
 /// A storage cap large enough that no test reaches it.
 pub const OPEN_CAP: [&str; 2] = ["--storage-cap-bytes", "1000000000"];
 
@@ -36,6 +43,8 @@ pub struct App {
     launch: Launch,
     // Only `restart_with` takes it, to hand it to the next app.
     storage: Option<tempfile::TempDir>,
+    // In canister mode, the canister the app keeps its blobs in; handed over like `storage`.
+    canister: Option<Canister>,
 }
 
 impl App {
@@ -75,8 +84,19 @@ impl App {
     /// Stops this app and starts another on the same storage with `settings`.
     pub fn restart_with(mut self, settings: &[&str]) -> Self {
         let storage = self.storage.take().unwrap();
+        let canister = self.canister.take();
         drop(self);
-        Self::spawn_in(storage, 3600, 3600, settings)
+        Self::spawn_in(storage, canister, 3600, 3600, settings)
+    }
+
+    /// The canister this app keeps its blobs in, in canister mode.
+    pub fn canister(&self) -> Option<&Canister> {
+        self.canister.as_ref()
+    }
+
+    /// The storage directory the app was started on.
+    pub fn storage(&self) -> &Path {
+        self.storage.as_ref().unwrap().path()
     }
 
     /// Whether the suite runs against an image, where `connector` resolves as it does in a bundle.
@@ -87,6 +107,7 @@ impl App {
     fn spawn(retention_secs: u32, sweep_secs: u32, settings: &[&str]) -> Self {
         Self::spawn_in(
             tempfile::tempdir().unwrap(),
+            canister_mode().then(Canister::start),
             retention_secs,
             sweep_secs,
             settings,
@@ -114,11 +135,15 @@ impl App {
 
     fn spawn_in(
         storage: tempfile::TempDir,
+        canister: Option<Canister>,
         retention_secs: u32,
         sweep_secs: u32,
         settings: &[&str],
     ) -> Self {
         let mut launch = Self::launch(storage.path(), settings);
+        if let Some(canister) = &canister {
+            launch.args(canister.settings());
+        }
         let mut child = launch
             .args(["--retention-secs", &retention_secs.to_string()])
             .args(["--sweep-interval-secs", &sweep_secs.to_string()])
@@ -138,6 +163,7 @@ impl App {
             client: Client::new(),
             child,
             storage: Some(storage),
+            canister,
             launch,
         }
     }

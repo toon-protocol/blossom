@@ -8,6 +8,9 @@
 use std::io;
 use std::path::Path;
 
+pub mod canister;
+pub mod record;
+
 use crate::hash::BlobHash;
 use crate::payment::Payment;
 
@@ -34,6 +37,9 @@ pub struct BackingStatus {
 pub enum BackingError {
     #[error("no bytes are kept for {0}")]
     NotFound(BlobHash),
+    /// The backing did not answer, or not in time: a passing failure, never "not found".
+    #[error("{0}")]
+    Unavailable(String),
     #[error(transparent)]
     Failed(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -97,6 +103,41 @@ pub trait Backing: Send + Sync {
     /// # Errors
     /// Fails if the backing cannot be read.
     fn status(&self) -> Result<BackingStatus, BackingError>;
+}
+
+impl<B: Backing + ?Sized> Backing for Box<B> {
+    fn keep(
+        &self,
+        hash: &BlobHash,
+        bytes: &[u8],
+        record: &HoldingRecord,
+    ) -> Result<(), BackingError> {
+        (**self).keep(hash, bytes, record)
+    }
+
+    fn set_record(&self, hash: &BlobHash, record: &HoldingRecord) -> Result<(), BackingError> {
+        (**self).set_record(hash, record)
+    }
+
+    fn end_holding(&self, hash: &BlobHash, owner: &str) -> Result<(), BackingError> {
+        (**self).end_holding(hash, owner)
+    }
+
+    fn remove(&self, hash: &BlobHash) -> Result<(), BackingError> {
+        (**self).remove(hash)
+    }
+
+    fn fetch(&self, hash: &BlobHash) -> Result<Vec<u8>, BackingError> {
+        (**self).fetch(hash)
+    }
+
+    fn records(&self) -> Result<Option<Vec<(BlobHash, HoldingRecord)>>, BackingError> {
+        (**self).records()
+    }
+
+    fn status(&self) -> Result<BackingStatus, BackingError> {
+        (**self).status()
+    }
 }
 
 /// Blob bytes in files under the storage directory. The holdings database is the only record of

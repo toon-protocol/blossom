@@ -144,6 +144,20 @@ pub struct Config {
     #[arg(long, env = "TOON_BLOB_CYCLES_WARNING_LEVEL",
           default_value_t = DEFAULT_CYCLES_WARNING_LEVEL)]
     pub cycles_warning_level: u128,
+
+    /// A one-off operator task to run instead of serving.
+    #[command(subcommand)]
+    pub command: Option<Task>,
+}
+
+/// An operator task the binary runs and then exits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::Subcommand)]
+pub enum Task {
+    /// Copies every live blob and its holdings from the disk deployment in the storage directory
+    /// into the canister the canister settings name. It deletes nothing from disk and changes
+    /// nothing in the database; what the canister already has is skipped, so an interrupted run
+    /// is resumed by running it again. Exits non-zero if any blob failed.
+    CopyToCanister,
 }
 
 impl Config {

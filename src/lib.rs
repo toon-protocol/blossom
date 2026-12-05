@@ -9,6 +9,7 @@ pub mod auth;
 pub mod backing;
 mod blob_files;
 pub mod config;
+pub mod copy;
 pub mod descriptor;
 pub mod error;
 pub mod funding;

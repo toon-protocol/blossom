@@ -149,6 +149,29 @@ impl Canister {
         decode_one::<Option<Vec<u8>>>(&reply).unwrap().is_some()
     }
 
+    /// Every record the canister keeps, as (hex hash, holding key) pairs, in its order.
+    pub fn holdings(&self) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let arg = encode_args((after, 1000_u64)).unwrap();
+            let reply = self
+                .pic
+                .query_call(self.id, self.permitted, "list_records", arg)
+                .unwrap();
+            let page: Page = decode_one(&reply).unwrap();
+            found.extend(
+                page.records
+                    .into_iter()
+                    .map(|r| (hex::encode(r.hash), r.holding_key)),
+            );
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return found,
+            }
+        }
+    }
+
     /// The holding keys of every record the canister keeps on the blob hash `hash` (hex).
     pub fn holding_keys(&self, hash: &str) -> Vec<String> {
         let hash = hex::decode(hash).unwrap();

@@ -422,6 +422,32 @@ impl Holdings {
         Ok(unheld.iter().filter_map(|h| BlobHash::parse(h)).collect())
     }
 
+    /// The holdings expired at `now` on blobs another holding still keeps live, as (blob, owner).
+    ///
+    /// # Errors
+    /// Fails on a database error.
+    pub fn expired_on_kept_blobs(&self, now: u64) -> rusqlite::Result<Vec<(BlobHash, String)>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT h.sha256, h.owner FROM holdings h
+             WHERE h.expires_at <= ?1 AND EXISTS (
+                 SELECT 1 FROM holdings l WHERE l.sha256 = h.sha256 AND l.expires_at > ?1
+             )
+             ORDER BY h.sha256, h.owner",
+        )?;
+        let rows = stmt.query_map(params![now], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut expired = Vec::new();
+        for row in rows {
+            let (hash, owner) = row?;
+            if let Some(hash) = BlobHash::parse(&hash) {
+                expired.push((hash, owner));
+            }
+        }
+        Ok(expired)
+    }
+
     /// Ends every owner's holding on the blob, live or not; returns how many were ended. The bytes
     /// are removed by the collection the caller runs next.
     ///

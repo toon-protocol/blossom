@@ -155,13 +155,17 @@ impl<B: Backing> Keeping<B> {
             return Ok(None);
         };
         let mut dead = HashSet::new();
+        let mut expired = Vec::new();
         let mut live = Vec::with_capacity(records.len());
         for (hash, record) in records {
             if touched.contains(&hash) {
                 continue;
             }
-            if record.expires_at <= now || self.taken_down.contains(&hash) {
+            if self.taken_down.contains(&hash) {
                 dead.insert(hash);
+            } else if record.expires_at <= now {
+                dead.insert(hash.clone());
+                expired.push((hash, record.owner));
             } else {
                 live.push((hash, record));
             }
@@ -170,9 +174,13 @@ impl<B: Backing> Keeping<B> {
             dead.remove(hash);
         }
         let reconciled = self.holdings.reconcile(&live, &touched)?;
-        // Nothing else will ever end the records of a blob the database does not know.
+        // Nothing else will ever end the records of a blob the database does not know, or an
+        // expired record the database never had.
         for hash in &dead {
             self.backing.remove(hash)?;
+        }
+        for (hash, owner) in expired.iter().filter(|(hash, _)| !dead.contains(hash)) {
+            self.backing.end_holding(hash, owner)?;
         }
         self.collect_unheld(&mut writing, now)?;
         if reconciled != Reconciled::default() {
@@ -335,7 +343,8 @@ impl<B: Backing> Keeping<B> {
         Ok(())
     }
 
-    /// Ends the holdings expired at `now` and deletes the bytes of every blob left unheld.
+    /// Ends the holdings expired at `now`, in the backing too, and deletes the bytes of every
+    /// blob left unheld.
     /// Returns how many blobs were deleted.
     ///
     /// # Errors
@@ -351,6 +360,12 @@ impl<B: Backing> Keeping<B> {
         writing: &mut Writing<'_>,
         now: u64,
     ) -> Result<usize, Box<dyn std::error::Error>> {
+        // An expired holding on a blob another still keeps ends in the backing too, so its records
+        // track the live holdings; a blob left unheld is removed whole below.
+        for (hash, owner) in self.holdings.expired_on_kept_blobs(now)? {
+            writing.touch(&hash);
+            self.backing.end_holding(&hash, &owner)?;
+        }
         let unheld = self.holdings.sweep(now)?;
         for hash in &unheld {
             writing.touch(hash);
@@ -592,6 +607,10 @@ mod tests {
         fn disk(&self) -> &DiskBacking {
             self.disk.as_ref().unwrap()
         }
+
+        fn ended(&self) -> Vec<(BlobHash, String)> {
+            self.ended.lock().unwrap().clone()
+        }
     }
 
     impl Backing for Rigged {
@@ -737,6 +756,37 @@ mod tests {
             .map(|(hash, _)| hash)
             .collect();
         assert_eq!(owned, [BlobHash::of(b"uploaded")]);
+    }
+
+    #[test]
+    fn the_sweep_ends_an_expired_holding_in_the_backing_while_another_keeps_the_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = rigged(dir.path(), Rigged::on(dir.path()));
+        let hash = BlobHash::of(b"hello");
+        keeping.accept(&paid(OWNER, b"hello"), 1000).unwrap();
+        keeping.accept(&paid(OTHER, b"hello"), 1050).unwrap();
+        keeping.sweep(1000 + RETENTION).unwrap();
+        assert_eq!(keeping.backing.ended(), [(hash, OWNER.to_owned())]);
+    }
+
+    #[test]
+    fn reconciling_ends_an_expired_record_on_a_blob_another_record_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = BlobHash::of(b"shared");
+        let keeping = rigged(
+            dir.path(),
+            Rigged {
+                records: Mutex::new(Some(vec![
+                    (hash.clone(), record(OWNER, 999)),
+                    (hash.clone(), record(OTHER, 2000)),
+                ])),
+                ..Rigged::on(dir.path())
+            },
+        );
+        keeping.reconcile(1000).unwrap();
+        assert_eq!(keeping.backing.ended(), [(hash, OWNER.to_owned())]);
+        assert!(keeping.list(OWNER, 1000, None, None).unwrap().is_empty());
+        assert_eq!(keeping.list(OTHER, 1000, None, None).unwrap().len(), 1);
     }
 
     #[test]

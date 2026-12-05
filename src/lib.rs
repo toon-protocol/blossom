@@ -6,6 +6,7 @@
 
 pub mod acceptance;
 pub mod auth;
+pub mod backing;
 mod blob_files;
 pub mod config;
 pub mod descriptor;

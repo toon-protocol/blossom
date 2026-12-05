@@ -5,6 +5,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::backing::HoldingRecord;
 use crate::hash::BlobHash;
 use crate::payment::Payment;
 use crate::report::Report;
@@ -32,6 +33,15 @@ pub struct Recorded {
     pub expires_at: u64,
     /// The latest expiry across the blob's live holdings, this one included.
     pub sunset: u64,
+}
+
+/// A paid upload's holding, worked out before anything is written, so the backing can keep it
+/// first and the database can record exactly the same.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Planned {
+    /// Whether the blob is recorded afresh: none of its holdings is live.
+    pub created: bool,
+    pub record: HoldingRecord,
 }
 
 pub struct Holdings {
@@ -108,15 +118,17 @@ impl Holdings {
         tx.commit()
     }
 
-    /// Records a paid upload as the owner's holding on the blob. The holding's expiry becomes
-    /// `max(now, current expiry) + retention`. A blob with no live holding left is recorded afresh,
-    /// as if the sweep had already run. The payer, amount and chain are kept in their own columns,
-    /// apart from the owner.
+    /// Plans a paid upload as the owner's holding on the blob, changing nothing. The holding's
+    /// expiry becomes `max(now, current expiry) + retention`. A blob with no live holding left is
+    /// planned afresh, as if the sweep had already run, with this upload's type and `now` as its
+    /// upload time; otherwise it keeps the type and upload time it was first recorded with.
+    ///
+    /// The plan holds while nothing else writes, so plan and record under one write lock.
     ///
     /// # Errors
-    /// Fails on a database error; nothing is recorded then.
+    /// Fails on a database error.
     #[allow(clippy::too_many_arguments)]
-    pub fn record(
+    pub fn plan(
         &self,
         hash: &BlobHash,
         size: u64,
@@ -125,32 +137,64 @@ impl Holdings {
         payment: &Payment,
         now: u64,
         retention: u64,
-    ) -> rusqlite::Result<Recorded> {
-        let mut db = self.db();
-        let tx = db.transaction()?;
-        let created = tx.execute(
-            "INSERT INTO blobs (sha256, size, content_type, uploaded) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (sha256) DO UPDATE SET
-                 size = excluded.size, content_type = excluded.content_type,
-                 uploaded = excluded.uploaded
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM holdings WHERE sha256 = excluded.sha256 AND expires_at > ?4
-             )",
-            params![hash.as_str(), size, content_type, now],
-        )? == 1;
-        let (content_type, uploaded): (String, u64) = tx.query_row(
-            "SELECT content_type, uploaded FROM blobs WHERE sha256 = ?1",
-            params![hash.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let current: Option<u64> = tx
+    ) -> rusqlite::Result<Planned> {
+        let live = self.live_blob(hash, now)?;
+        let current: Option<u64> = self
+            .db()
             .query_row(
                 "SELECT expires_at FROM holdings WHERE sha256 = ?1 AND owner = ?2",
                 params![hash.as_str(), owner],
                 |row| row.get(0),
             )
             .optional()?;
-        let expires_at = current.map_or(now, |c| c.max(now)) + retention;
+        let created = live.is_none();
+        let (content_type, uploaded) = live.map_or((content_type.to_owned(), now), |b| {
+            (b.content_type, b.uploaded)
+        });
+        Ok(Planned {
+            created,
+            record: HoldingRecord {
+                owner: owner.to_owned(),
+                expires_at: current.map_or(now, |c| c.max(now)) + retention,
+                size,
+                content_type,
+                uploaded,
+                payment: payment.clone(),
+            },
+        })
+    }
+
+    /// Records a planned holding. A blob planned afresh replaces whatever row its expired
+    /// holdings left. The payer, amount and chain are kept in their own columns, apart from the
+    /// owner.
+    ///
+    /// # Errors
+    /// Fails on a database error; nothing is recorded then.
+    pub fn record_plan(
+        &self,
+        hash: &BlobHash,
+        planned: &Planned,
+        now: u64,
+    ) -> rusqlite::Result<Recorded> {
+        let record = &planned.record;
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO blobs (sha256, size, content_type, uploaded) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (sha256) DO UPDATE SET
+                 size = excluded.size, content_type = excluded.content_type,
+                 uploaded = excluded.uploaded
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM holdings WHERE sha256 = excluded.sha256 AND expires_at > ?5
+             )",
+            params![
+                hash.as_str(),
+                record.size,
+                record.content_type,
+                record.uploaded,
+                now
+            ],
+        )?;
         tx.execute(
             "INSERT INTO holdings (sha256, owner, expires_at, payer, amount, chain)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -159,11 +203,11 @@ impl Holdings {
                  amount = excluded.amount, chain = excluded.chain",
             params![
                 hash.as_str(),
-                owner,
-                expires_at,
-                payment.payer(),
-                payment.amount().to_string(),
-                payment.chain()
+                record.owner,
+                record.expires_at,
+                record.payment.payer(),
+                record.payment.amount().to_string(),
+                record.payment.chain()
             ],
         )?;
         let sunset: u64 = tx.query_row(
@@ -173,10 +217,10 @@ impl Holdings {
         )?;
         tx.commit()?;
         Ok(Recorded {
-            created,
-            content_type,
-            uploaded,
-            expires_at,
+            created: planned.created,
+            content_type: record.content_type.clone(),
+            uploaded: record.uploaded,
+            expires_at: record.expires_at,
             sunset,
         })
     }
@@ -339,6 +383,37 @@ mod tests {
         .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
         .collect();
         Payment::from_headers(&headers).unwrap()
+    }
+
+    /// Plans and records, as Keeping does under its write lock.
+    trait Record {
+        #[allow(clippy::too_many_arguments)]
+        fn record(
+            &self,
+            hash: &BlobHash,
+            size: u64,
+            content_type: &str,
+            owner: &str,
+            payment: &Payment,
+            now: u64,
+            retention: u64,
+        ) -> rusqlite::Result<Recorded>;
+    }
+
+    impl Record for Holdings {
+        fn record(
+            &self,
+            hash: &BlobHash,
+            size: u64,
+            content_type: &str,
+            owner: &str,
+            payment: &Payment,
+            now: u64,
+            retention: u64,
+        ) -> rusqlite::Result<Recorded> {
+            let planned = self.plan(hash, size, content_type, owner, payment, now, retention)?;
+            self.record_plan(hash, &planned, now)
+        }
     }
 
     #[test]

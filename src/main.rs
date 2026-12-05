@@ -18,6 +18,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .keeping
             .take_down(blossom::state::now())
             .map_err(|e| e.to_string())?;
+        // The backing's records win over the database: a fresh server rebuilds from them.
+        state
+            .keeping
+            .reconcile(blossom::state::now())
+            .map_err(|e| format!("the holdings could not be checked against the backing: {e}"))?;
         blossom::funding::log_status(&state);
         Ok::<_, String>(state)
     })

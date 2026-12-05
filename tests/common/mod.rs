@@ -45,8 +45,9 @@ pub struct App {
     launch: Launch,
     // Only `restart_with` takes it, to hand it to the next app.
     storage: Option<tempfile::TempDir>,
-    // In canister mode, the canister the app keeps its blobs in; handed over like `storage`.
-    canister: Option<Canister>,
+    // In canister mode, the canister the app keeps its blobs in; handed over like `storage`, and
+    // shared with any app started beside this one.
+    canister: Option<Arc<Canister>>,
     // Every line the app has written to its log (stderr) so far.
     log: Arc<Mutex<Vec<String>>>,
 }
@@ -121,9 +122,29 @@ impl App {
         Self::spawn_in(storage, canister, 3600, 3600, settings)
     }
 
+    /// Stops this app and starts another with `settings` on a fresh storage directory, pointed at
+    /// the same canister: the server-loss case.
+    pub fn restart_fresh(mut self, settings: &[&str]) -> Self {
+        let canister = self.canister.take();
+        drop(self);
+        Self::spawn_in(tempfile::tempdir().unwrap(), canister, 3600, 3600, settings)
+    }
+
+    /// A second app with `settings` on its own fresh storage directory, keeping its blobs in the
+    /// same canister as this one: a writer behind this app's back.
+    pub fn start_beside(&self, settings: &[&str]) -> Self {
+        Self::spawn_in(
+            tempfile::tempdir().unwrap(),
+            self.canister.clone(),
+            3600,
+            3600,
+            settings,
+        )
+    }
+
     /// The canister this app keeps its blobs in, in canister mode.
     pub fn canister(&self) -> Option<&Canister> {
-        self.canister.as_ref()
+        self.canister.as_deref()
     }
 
     /// The storage directory the app was started on.
@@ -139,7 +160,7 @@ impl App {
     fn spawn(retention_secs: u32, sweep_secs: u32, settings: &[&str]) -> Self {
         Self::spawn_in(
             tempfile::tempdir().unwrap(),
-            canister_mode().then(Canister::start),
+            canister_mode().then(|| Arc::new(Canister::start())),
             retention_secs,
             sweep_secs,
             settings,
@@ -167,7 +188,7 @@ impl App {
 
     fn spawn_in(
         storage: tempfile::TempDir,
-        canister: Option<Canister>,
+        canister: Option<Arc<Canister>>,
         retention_secs: u32,
         sweep_secs: u32,
         settings: &[&str],

@@ -1,5 +1,5 @@
-//! The sweep timer: Keeping ends expired holdings and deletes the bytes of unheld blobs, then the
-//! canister backing's status is logged.
+//! The sweep timer: Keeping checks its holdings against the backing's records, ends expired
+//! holdings and deletes the bytes of unheld blobs, then the canister backing's status is logged.
 
 use std::time::Duration;
 
@@ -13,6 +13,10 @@ pub async fn run(state: SharedState, interval: Duration) {
         ticker.tick().await;
         let pass = state.clone();
         match tokio::task::spawn_blocking(move || {
+            // A write that landed in the backing after its deadline is picked up here.
+            if let Err(e) = pass.keeping.reconcile(now()) {
+                eprintln!("checking the holdings against the backing failed: {e}");
+            }
             let swept = pass.keeping.sweep(now()).map_err(|e| e.to_string());
             crate::funding::log_status(&pass);
             swept

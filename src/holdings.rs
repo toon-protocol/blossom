@@ -1,5 +1,6 @@
 //! Blob metadata, holdings and kept reports, in SQLite.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -42,6 +43,18 @@ pub struct Planned {
     /// Whether the blob is recorded afresh: none of its holdings is live.
     pub created: bool,
     pub record: HoldingRecord,
+}
+
+/// A holding's facts as the database keeps them: expiry, the blob's size, type and upload time,
+/// then payer, amount and chain.
+type Facts = (u64, u64, String, u64, String, String, String);
+
+/// How [`Holdings::reconcile`] changed the holdings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reconciled {
+    pub added: usize,
+    pub dropped: usize,
+    pub corrected: usize,
 }
 
 pub struct Holdings {
@@ -223,6 +236,97 @@ impl Holdings {
             expires_at: record.expires_at,
             sunset,
         })
+    }
+
+    /// Makes the holdings exactly `records`, each a live holding: holdings missing are added,
+    /// holdings not among them are ended, and ones that differ are corrected, with each blob's
+    /// size, type and upload time taken from its records. Blobs left with no holding are for the
+    /// collection the caller runs next.
+    ///
+    /// # Errors
+    /// Fails on a database error; nothing is changed then.
+    pub fn reconcile(&self, records: &[(BlobHash, HoldingRecord)]) -> rusqlite::Result<Reconciled> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let mut held: HashMap<(String, String), Facts> = HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT h.sha256, h.owner, h.expires_at, b.size, b.content_type, b.uploaded,
+                        h.payer, h.amount, h.chain
+                 FROM holdings h JOIN blobs b ON b.sha256 = h.sha256",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    (row.get(0)?, row.get(1)?),
+                    (
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                    ),
+                ))
+            })?;
+            for row in rows {
+                let (key, value) = row?;
+                held.insert(key, value);
+            }
+        }
+        let mut reconciled = Reconciled::default();
+        for (hash, record) in records {
+            let wanted = (
+                record.expires_at,
+                record.size,
+                record.content_type.clone(),
+                record.uploaded,
+                record.payment.payer().to_owned(),
+                record.payment.amount().to_string(),
+                record.payment.chain().to_owned(),
+            );
+            match held.remove(&(hash.as_str().to_owned(), record.owner.clone())) {
+                None => reconciled.added += 1,
+                Some(current) if current != wanted => reconciled.corrected += 1,
+                Some(_) => continue,
+            }
+            tx.execute(
+                "INSERT INTO blobs (sha256, size, content_type, uploaded) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (sha256) DO UPDATE SET
+                     size = excluded.size, content_type = excluded.content_type,
+                     uploaded = excluded.uploaded",
+                params![
+                    hash.as_str(),
+                    record.size,
+                    record.content_type,
+                    record.uploaded
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO holdings (sha256, owner, expires_at, payer, amount, chain)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (sha256, owner) DO UPDATE SET
+                     expires_at = excluded.expires_at, payer = excluded.payer,
+                     amount = excluded.amount, chain = excluded.chain",
+                params![
+                    hash.as_str(),
+                    record.owner,
+                    record.expires_at,
+                    record.payment.payer(),
+                    record.payment.amount().to_string(),
+                    record.payment.chain()
+                ],
+            )?;
+        }
+        for (sha256, owner) in held.keys() {
+            tx.execute(
+                "DELETE FROM holdings WHERE sha256 = ?1 AND owner = ?2",
+                params![sha256, owner],
+            )?;
+            reconciled.dropped += 1;
+        }
+        tx.commit()?;
+        Ok(reconciled)
     }
 
     /// Ends the owner's live holding on the blob; true if there was one to end. Other owners'

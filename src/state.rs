@@ -7,12 +7,15 @@ use crate::backing::canister::CanisterBacking;
 use crate::backing::{Backing, DiskBacking};
 use crate::config::Config;
 use crate::keeping::Keeping;
+use crate::reports::Reports;
 
 /// Shared by both listeners.
 pub struct AppState {
     pub config: Config,
     /// The blobs, holdings and takedowns the app keeps, behind one interface.
     pub keeping: Keeping<Box<dyn Backing>>,
+    /// The BUD-09 reports kept for the operator, in the holdings' database file.
+    pub reports: Reports,
     /// The origins a mirror may fetch from without the mirror guard.
     pub mirror_origins: HashSet<String>,
 }
@@ -54,9 +57,11 @@ impl AppState {
             config.retention_secs,
             config.taken_down()?,
         )?;
+        let reports = Reports::open(&config.storage_dir.join("blossom.db"))?;
         Ok(Arc::new(Self {
             config,
             keeping,
+            reports,
             mirror_origins,
         }))
     }

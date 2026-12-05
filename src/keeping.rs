@@ -20,7 +20,6 @@ use crate::hash::BlobHash;
 use crate::holdings::Holdings;
 pub use crate::holdings::{BlobInfo, Reconciled, Recorded};
 use crate::payment::Payment;
-use crate::report::Report;
 
 /// A paid write as Keeping takes it: the bytes and their hash, the type the client stated, the
 /// owner whose holding it is, and the connector's statement of what paid.
@@ -415,16 +414,6 @@ impl<B: Backing> Keeping<B> {
     ) -> Result<Vec<(BlobHash, BlobInfo)>, ApiError> {
         self.holdings
             .list(owner, now, cursor, limit)
-            .map_err(ApiError::internal)
-    }
-
-    /// Keeps a verified report for the operator; it changes nothing else.
-    ///
-    /// # Errors
-    /// Fails on a database error.
-    pub fn keep_report(&self, report: &Report, now: u64) -> Result<(), ApiError> {
-        self.holdings
-            .keep_report(report, now)
             .map_err(ApiError::internal)
     }
 }

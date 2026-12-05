@@ -22,6 +22,7 @@ pub mod mirror;
 pub mod payment;
 pub mod public;
 pub mod report;
+pub mod reports;
 pub mod state;
 pub mod sunset;
 pub mod sweep;

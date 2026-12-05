@@ -55,6 +55,21 @@ impl Report {
         &self.raw
     }
 
+    /// A report built by hand for store tests: reporter `"reporter"`, raw event `"raw <id>"`.
+    #[cfg(test)]
+    pub(crate) fn for_test(event_id: &str, blobs: &[(&str, &str)], content: &str) -> Self {
+        Self {
+            event_id: event_id.to_owned(),
+            reporter: "reporter".to_owned(),
+            blobs: blobs
+                .iter()
+                .map(|(h, t)| (BlobHash::parse(h).unwrap(), (*t).to_owned()))
+                .collect(),
+            content: content.to_owned(),
+            raw: format!("raw {event_id}"),
+        }
+    }
+
     /// Parses and verifies a report event.
     ///
     /// # Errors
@@ -102,9 +117,10 @@ pub async fn put_report(
     let body = read_body(body, MAX_REPORT_BYTES).await?;
     let report = Report::parse(&body)?;
     let at = now();
-    tokio::task::spawn_blocking(move || state.keeping.keep_report(&report, at))
+    tokio::task::spawn_blocking(move || state.reports.keep(&report, at))
         .await
-        .map_err(ApiError::internal)??;
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
     Ok(StatusCode::OK)
 }
 

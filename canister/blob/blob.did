@@ -1,6 +1,7 @@
 // The blob canister. It holds bytes named by sha256 and one opaque record per holding, and knows
-// no rule about retention, price or acceptance. Every method, queries included, is refused
-// (the call is rejected) for any caller but the identity permitted at install.
+// no rule about retention, price or acceptance. Every method but `set_permitted`, queries included,
+// is refused (the call is rejected) for any caller but the permitted identity, which is set at
+// install and replaced only by a controller.
 type KeepError = variant {
   // The bytes do not hash to the name given.
   HashMismatch;
@@ -41,7 +42,8 @@ service : (permitted : principal) -> {
   set_record : (hash : blob, holding_key : text, holding_record : blob) -> (variant { Ok; Err : SetRecordError });
   // Removes the bytes under `hash` and every record on it. True if the blob was held.
   remove : (hash : blob) -> (bool);
-  // Up to `limit` records strictly after the cursor `after` (absent to start), as a query.
+  // Up to `limit` records (at most 1000, and at least one if any remain) strictly after the cursor
+  // `after` (absent to start), as a query. A page also stops early near 1 MiB of keys and records.
   list_records : (after : opt blob, limit : nat64) -> (Page) query;
   // The same listing as an update call, through consensus.
   list_records_certified : (after : opt blob, limit : nat64) -> (Page);

@@ -10,7 +10,8 @@ The canister is deep and dumb. It holds bytes named by sha256 and one opaque rec
 under a holding key the blob app chooses, and knows no rule about retention, price or acceptance.
 Its one invariant is that a blob's bytes are held exactly while it has at least one record. It
 answers one permitted identity, set when it is installed, and refuses every other caller, queries
-included.
+included. A controller of the canister can replace the permitted identity, so an operator can
+replace a server's key; nobody else can.
 
 ## Rejected
 

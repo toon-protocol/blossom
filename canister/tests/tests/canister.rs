@@ -696,7 +696,16 @@ fn records_and_the_totals_survive_an_upgrade() {
             Some(h.controller),
         )
         .unwrap();
-    assert_eq!(h.list_all(true, 10).len(), 2);
+    let hash = Sha256::digest(b"durable").to_vec();
+    let record = |key: &str, record: &[u8]| HoldingRecord {
+        hash: hash.clone(),
+        holding_key: key.to_string(),
+        record: record.to_vec(),
+    };
+    assert_eq!(
+        h.list_all(true, 10),
+        vec![record("a", b"record"), record("b", b"second")]
+    );
     let s = h.status();
     assert_eq!((s.bytes_held, s.blob_count), (7, 1));
     assert_eq!(h.fetch(b"durable"), Some(b"durable".to_vec()));
@@ -717,4 +726,25 @@ fn a_changed_permitted_identity_survives_an_upgrade() {
         )
         .unwrap();
     assert!(h.status_as(new_key).is_ok());
+    assert!(h.status_as(h.permitted).is_err());
+}
+
+#[test]
+fn a_page_counts_holding_keys_towards_its_byte_cap() {
+    let h = Harness::new();
+    let bytes = b"keys count";
+    let hash = Sha256::digest(bytes);
+    let record = vec![0u8; 1024];
+    // 600 holdings of about 2 KiB each, keys and records, is over the 1 MiB page cap, though
+    // the records alone are not.
+    for i in 0..600 {
+        let key = format!("{i:04}{}", "k".repeat(1020));
+        h.keep_as(h.permitted, &hash, bytes, &key, &record)
+            .unwrap()
+            .unwrap();
+    }
+    let first = h.list_as(h.permitted, true, None, 1000).unwrap();
+    assert!(first.next.is_some());
+    assert!(first.records.len() < 600);
+    assert_eq!(h.list_all(true, 1000).len(), 600);
 }

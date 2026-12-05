@@ -28,8 +28,8 @@ const MAX_RECORD_LEN: usize = 64 * 1024;
 
 /// The most records one page returns, however large the caller asks for.
 const MAX_PAGE_RECORDS: usize = 1000;
-/// A page stops adding records once its records add up to this many bytes, so a reply stays well
-/// under the 2 MiB message limit. It always holds at least one record.
+/// A page stops adding records once their keys and records add up to this many bytes, so a reply
+/// stays well under the 2 MiB message limit. It always holds at least one record, even at limit 0.
 const MAX_PAGE_BYTES: usize = 1024 * 1024;
 
 #[derive(CandidType, Deserialize, Debug, PartialEq, Eq)]
@@ -313,13 +313,13 @@ fn page(after: Option<Vec<u8>>, limit: u64) -> Page {
         let mut more = false;
         for entry in s.records.range((start, Unbounded)) {
             let (key, record) = (entry.key(), entry.value());
-            if !records.is_empty()
-                && (records.len() >= limit || size + record.0.len() > MAX_PAGE_BYTES)
+            let entry_size = key.0.len() + record.0.len();
+            if !records.is_empty() && (records.len() >= limit || size + entry_size > MAX_PAGE_BYTES)
             {
                 more = true;
                 break;
             }
-            size += record.0.len();
+            size += entry_size;
             last = Some(key.0.clone());
             records.push(HoldingRecord {
                 hash: key.0[..HASH_LEN].to_vec(),

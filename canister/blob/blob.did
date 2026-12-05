@@ -10,6 +10,26 @@ type KeepError = variant {
   TooLarge;
 };
 
+type SetRecordError = variant {
+  // The hash is not 32 bytes.
+  BadHash;
+  // The holding key or the record is over its size limit.
+  TooLarge;
+  // No blob is held under the hash.
+  NotHeld;
+};
+
+type HoldingRecord = record { hash : blob; holding_key : text; "record" : blob };
+
+type Page = record {
+  // In key order (hash, then holding key).
+  records : vec HoldingRecord;
+  // Pass as `after` for the next page; absent on the last.
+  next : opt blob;
+};
+
+type Status = record { cycles : nat; bytes_held : nat64; blob_count : nat64 };
+
 service : (permitted : principal) -> {
   // Checks the bytes hash to `hash`, stores them if absent and sets the record for (hash, holding_key).
   keep : (hash : blob, bytes : blob, holding_key : text, holding_record : blob) -> (variant { Ok; Err : KeepError });
@@ -17,4 +37,16 @@ service : (permitted : principal) -> {
   fetch : (hash : blob) -> (opt blob) query;
   // Removes the record for (hash, holding_key), and the bytes if it was the last. True if a record was removed.
   end : (hash : blob, holding_key : text) -> (bool);
+  // Sets the record for (hash, holding_key) on a blob already held; no bytes are sent. Refused if the blob isn't held.
+  set_record : (hash : blob, holding_key : text, holding_record : blob) -> (variant { Ok; Err : SetRecordError });
+  // Removes the bytes under `hash` and every record on it. True if the blob was held.
+  remove : (hash : blob) -> (bool);
+  // Up to `limit` records strictly after the cursor `after` (absent to start), as a query.
+  list_records : (after : opt blob, limit : nat64) -> (Page) query;
+  // The same listing as an update call, through consensus.
+  list_records_certified : (after : opt blob, limit : nat64) -> (Page);
+  // Cycles balance, bytes held and blob count.
+  status : () -> (Status) query;
+  // Replaces the permitted identity. Callable only by a controller of the canister.
+  set_permitted : (permitted : principal) -> ();
 }

@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::error::ApiError;
 use crate::hash::BlobHash;
 
-const AUTH_KIND: u16 = 24242;
+pub(crate) const AUTH_KIND: u16 = 24242;
 
 /// Reads a NIP-01 event. Its `pubkey` must be 64 lowercase hex characters, as NIP-01 writes it:
 /// the `nostr` crate would also take an `npub` or a `nostr:` URI there.
@@ -158,7 +158,12 @@ pub(crate) mod testing {
 
     /// An `Authorization` header value: an event of `kind` with `tags`, signed by a fixed key.
     /// `tamper` changes the content after signing.
-    pub(crate) fn header(kind: u16, tags: &[[&str; 2]], created_at: u64, tamper: bool) -> String {
+    pub(crate) fn signed_header(
+        kind: u16,
+        tags: &[[&str; 2]],
+        created_at: u64,
+        tamper: bool,
+    ) -> String {
         let key = SigningKey::from_bytes(&[7u8; 32]).unwrap();
         let pubkey = hex::encode(key.verifying_key().to_bytes());
         let tags: Vec<Vec<String>> = tags
@@ -181,7 +186,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::header;
+    use super::testing::signed_header as header;
     use super::*;
 
     const NOW: u64 = 1_000_000;
@@ -213,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn the_extractor_reads_the_authorization_header() {
+    fn from_headers_reads_the_authorization_header() {
         let h = header(AUTH_KIND, &good_tags(), NOW - 1, false);
         let auth = Authorization::from_headers(
             &headers(Some(&h)),
@@ -226,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn the_extractor_refuses_a_missing_header() {
+    fn from_headers_refuses_a_missing_header() {
         let why = unauthorized(Authorization::from_headers(
             &headers(None),
             NOW,
@@ -237,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn the_extractor_checks_server_tags_against_the_configured_domain() {
+    fn from_headers_checks_server_tags_against_the_configured_domain() {
         let mut tags = good_tags().to_vec();
         tags.push(["server", "blobs.test"]);
         let h = header(AUTH_KIND, &tags, NOW - 1, false);
@@ -248,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn the_extractor_checks_the_action() {
+    fn from_headers_checks_the_action() {
         let h = header(AUTH_KIND, &good_tags(), NOW - 1, false);
         let for_verb = |verb| {
             Authorization::from_headers(

@@ -131,7 +131,8 @@ pub(crate) async fn accept_and_hold(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::testing::header;
+    use crate::auth::AUTH_KIND;
+    use crate::auth::testing::signed_header;
     use axum::body::Body;
     use axum::http::HeaderMap;
     use clap::Parser;
@@ -148,7 +149,7 @@ mod tests {
 
     fn request(tags: &[[&str; 2]], claimed: Option<&str>) -> HeaderMap {
         let mut headers = HeaderMap::new();
-        let auth = header(24242, tags, NOW - 1, false);
+        let auth = signed_header(AUTH_KIND, tags, NOW - 1, false);
         headers.insert(header::AUTHORIZATION, auth.parse().unwrap());
         if let Some(claimed) = claimed {
             headers.insert("x-sha-256", claimed.parse().unwrap());

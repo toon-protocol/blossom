@@ -24,6 +24,11 @@ pub const DEFAULT_CANISTER_WRITE_DEADLINE_MS: u64 = 3_000;
 /// rate measured on 2026-12-04. Set it to cover the time it takes you to notice and top up.
 pub const DEFAULT_CYCLES_WARNING_LEVEL: u128 = 5_000_000_000_000;
 
+/// The largest blob one canister call can carry. One blob is one call, and a call's message is at
+/// most 2 MiB: this leaves 64 KiB for the holding record (its own limit) and 4 KiB for the hash,
+/// holding key, signature and envelope.
+pub const CANISTER_CALL_MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024 - 64 * 1024 - 4 * 1024;
+
 /// Where the blob app keeps blob bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum BackingKind {
@@ -71,7 +76,8 @@ pub struct Config {
           value_parser = clap::value_parser!(u64).range(1..))]
     pub sweep_interval_secs: u64,
 
-    /// The largest blob one paid upload may carry, in bytes. Over it is `413`.
+    /// The largest blob one paid upload may carry, in bytes. Over it is `413`. With the canister
+    /// backing it may be at most [`CANISTER_CALL_MAX_BLOB_BYTES`], or startup is refused.
     #[arg(long, env = "TOON_BLOB_MAX_BLOB_BYTES", default_value_t = DEFAULT_MAX_BLOB_BYTES)]
     pub max_blob_bytes: u64,
 
@@ -86,7 +92,7 @@ pub struct Config {
     pub allowed_content_types: Option<Vec<String>>,
 
     /// The largest source one paid mirror may fetch, in bytes: a fetch is cut off past it. Over it
-    /// is `413`.
+    /// is `413`. With the canister backing it may be at most [`CANISTER_CALL_MAX_BLOB_BYTES`].
     #[arg(long, env = "TOON_MIRROR_MAX_BYTES", default_value_t = DEFAULT_MAX_BLOB_BYTES)]
     pub mirror_max_bytes: u64,
 
@@ -190,13 +196,14 @@ impl Config {
     /// The canister backing's settings, or `None` on the disk backing.
     ///
     /// # Errors
-    /// Names the first setting the canister backing needs that is missing.
+    /// Names the first setting the canister backing needs that is missing, or a size limit over
+    /// what one canister call carries.
     pub fn canister(&self) -> Result<Option<CanisterSettings>, String> {
         if self.backing == BackingKind::Disk {
             return Ok(None);
         }
         let missing = |name: &str| format!("{name} is needed with TOON_BLOB_BACKING=canister");
-        Ok(Some(CanisterSettings {
+        let settings = CanisterSettings {
             canister_id: self
                 .canister_id
                 .clone()
@@ -210,7 +217,26 @@ impl Config {
                 .clone()
                 .ok_or_else(|| missing("TOON_BLOB_IC_IDENTITY_FILE"))?,
             write_deadline: std::time::Duration::from_millis(self.canister_write_deadline_ms),
-        }))
+        };
+        for (name, limit) in [
+            (
+                "TOON_BLOB_MAX_BLOB_BYTES (the upload and media limit)",
+                self.max_blob_bytes,
+            ),
+            (
+                "TOON_MIRROR_MAX_BYTES (the mirror limit)",
+                self.mirror_max_bytes,
+            ),
+        ] {
+            if limit > CANISTER_CALL_MAX_BLOB_BYTES {
+                return Err(format!(
+                    "{name} is {limit} bytes, over the {CANISTER_CALL_MAX_BLOB_BYTES} bytes one \
+                     canister call can carry with TOON_BLOB_BACKING=canister: lower it to at most \
+                     {CANISTER_CALL_MAX_BLOB_BYTES}"
+                ));
+            }
+        }
+        Ok(Some(settings))
     }
 
     /// This server's lowercase domain name, from the public URL: no scheme, port or path.

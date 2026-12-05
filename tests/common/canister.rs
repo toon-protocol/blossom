@@ -8,7 +8,7 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -55,13 +55,7 @@ impl Canister {
             "canister mode runs against the binary, not an image"
         );
         let keys = tempfile::tempdir().unwrap();
-        let identity_file = keys.path().join("identity.pem");
-        let pem = PrivateKey::generate().serialize_pkcs8_pem(PrivateKeyFormat::Pkcs8v2);
-        std::fs::write(&identity_file, &pem).unwrap();
-        let permitted = BasicIdentity::from_pem(pem.as_bytes())
-            .unwrap()
-            .sender()
-            .unwrap();
+        let (identity_file, permitted) = fresh_identity(keys.path());
 
         let mut pic = PocketIcBuilder::new()
             .with_nns_subnet()
@@ -205,6 +199,18 @@ fn pump(mut from: TcpStream, mut to: TcpStream, counted: Option<&AtomicU64>) {
         }
     }
     let _ = to.shutdown(Shutdown::Write);
+}
+
+/// A fresh Ed25519 identity written as a PEM file in `dir`, and its principal.
+pub fn fresh_identity(dir: &Path) -> (PathBuf, Principal) {
+    let file = dir.join("identity.pem");
+    let pem = PrivateKey::generate().serialize_pkcs8_pem(PrivateKeyFormat::Pkcs8v2);
+    std::fs::write(&file, &pem).unwrap();
+    let principal = BasicIdentity::from_pem(pem.as_bytes())
+        .unwrap()
+        .sender()
+        .unwrap();
+    (file, principal)
 }
 
 fn wasm() -> Vec<u8> {

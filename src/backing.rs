@@ -31,6 +31,8 @@ pub struct HoldingRecord {
 pub struct BackingStatus {
     pub bytes_held: u64,
     pub blob_count: u64,
+    /// The cycles balance paying for what is held, on a backing that has one: the canister.
+    pub cycles: Option<u128>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -236,7 +238,8 @@ mod tests {
             disk.status().unwrap(),
             BackingStatus {
                 bytes_held: 7,
-                blob_count: 2
+                blob_count: 2,
+                cycles: None,
             }
         );
         disk.remove(&BlobHash::of(b"hi")).unwrap();

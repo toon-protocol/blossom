@@ -18,6 +18,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .keeping
             .take_down(blossom::state::now())
             .map_err(|e| e.to_string())?;
+        blossom::funding::log_status(&state);
         Ok::<_, String>(state)
     })
     .await??;

@@ -11,6 +11,7 @@ mod blob_files;
 pub mod config;
 pub mod descriptor;
 pub mod error;
+pub mod funding;
 pub mod hash;
 mod holdings;
 pub mod keeping;

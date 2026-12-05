@@ -321,6 +321,8 @@ impl Backing for CanisterBacking {
         Ok(BackingStatus {
             bytes_held: status.bytes_held,
             blob_count: status.blob_count,
+            // A balance past u128 is far above any warning level.
+            cycles: Some(u128::try_from(status.cycles.0).unwrap_or(u128::MAX)),
         })
     }
 }

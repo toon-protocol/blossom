@@ -162,6 +162,207 @@ fn no_answer_to_an_upload_or_a_read_names_the_canister() {
     );
 }
 
+/// The cycles balance a status line reports, if `line` is one, with the bytes held and blob count.
+fn status_line(line: &str) -> Option<(u128, u64, u64)> {
+    let rest = line.strip_prefix("canister status: cycles balance ")?;
+    let (cycles, rest) = rest.split_once(", bytes held ")?;
+    let (bytes, count) = rest.split_once(", blob count ")?;
+    Some((
+        cycles.parse().ok()?,
+        bytes.parse().ok()?,
+        count.parse().ok()?,
+    ))
+}
+
+#[test]
+fn the_log_shows_the_cycles_balance_bytes_held_and_blob_count_at_startup_and_on_every_sweep() {
+    if !canister_mode() {
+        return;
+    }
+    let app = App::start_short_with(3600, 1, &OPEN_CAP);
+    let first = app.wait_for_log(0, |line| status_line(line).is_some());
+    let (cycles, bytes, count) = status_line(&app.log()[first]).unwrap();
+    assert!(cycles > 0);
+    assert_eq!((bytes, count), (0, 0));
+
+    let body = random_blob(1000);
+    assert_eq!(status(&upload(&app, &Signer::random(), &body)), 201);
+    // The next sweep reports the blob just kept.
+    app.wait_for_log(first + 1, |line| {
+        status_line(line).is_some_and(|(_, bytes, count)| bytes == 1000 && count == 1)
+    });
+}
+
+fn is_cycles_warning(line: &str) -> bool {
+    line.starts_with("warning: the canister's cycles balance")
+}
+
+#[test]
+fn a_warning_is_logged_when_the_cycles_balance_is_below_the_warning_level_and_not_above_it() {
+    if !canister_mode() {
+        return;
+    }
+    // The harness funds each canister with 100 T cycles.
+    let above_the_balance = App::start_short_with(
+        3600,
+        1,
+        &[
+            OPEN_CAP[0],
+            OPEN_CAP[1],
+            "--cycles-warning-level",
+            "1000000000000000",
+        ],
+    );
+    let warned = above_the_balance.wait_for_log(0, is_cycles_warning);
+    // On every sweep too, not just at startup.
+    above_the_balance.wait_for_log(warned + 1, is_cycles_warning);
+
+    let below_the_balance = App::start_short_with(
+        3600,
+        1,
+        &[OPEN_CAP[0], OPEN_CAP[1], "--cycles-warning-level", "1"],
+    );
+    let first = below_the_balance.wait_for_log(0, |line| status_line(line).is_some());
+    below_the_balance.wait_for_log(first + 1, |line| status_line(line).is_some());
+    assert!(
+        !below_the_balance
+            .log()
+            .iter()
+            .any(|line| is_cycles_warning(line)),
+        "a warning was logged above the warning level"
+    );
+}
+
+#[test]
+fn a_failed_status_call_is_logged_and_stops_neither_the_app_nor_the_sweep() {
+    if !canister_mode() {
+        return;
+    }
+    let app = App::start_short_with(3600, 1, &OPEN_CAP);
+    let body = random_blob(1000);
+    assert_eq!(status(&upload(&app, &Signer::random(), &body)), 201);
+
+    let canister = app.canister().unwrap();
+    canister.stop();
+    let failed = app.wait_for_log(0, |line| {
+        line.starts_with("warning: the canister's status could not be read")
+    });
+    // Still sweeping: the failure is logged again on the next pass.
+    app.wait_for_log(failed + 1, |line| {
+        line.starts_with("warning: the canister's status could not be read")
+    });
+
+    canister.resume();
+    app.wait_for_log(failed + 1, |line| {
+        status_line(line).is_some_and(|(_, bytes, count)| bytes == 1000 && count == 1)
+    });
+    assert_eq!(status(&app.read(&sha256_hex(&body)).send().unwrap()), 200);
+}
+
+#[test]
+fn an_upload_that_would_pass_the_storage_cap_is_refused_and_not_kept_in_the_canister() {
+    if !canister_mode() {
+        return;
+    }
+    let app = App::start_short_with(3600, 1, &["--storage-cap-bytes", "1500"]);
+    let signer = Signer::random();
+    let kept = random_blob(1000);
+    assert_eq!(status(&upload(&app, &signer, &kept)), 201);
+    let over = random_blob(1000);
+    let refused = upload(&app, &signer, &over);
+    assert_eq!(status(&refused), 507);
+    names_no_canister(&app, refused);
+    assert_eq!(status(&app.read(&sha256_hex(&over)).send().unwrap()), 404);
+
+    let from = app.log().len();
+    let line = app.wait_for_log(from, |line| status_line(line).is_some());
+    let (_, bytes, count) = status_line(&app.log()[line]).unwrap();
+    assert_eq!(
+        (bytes, count),
+        (1000, 1),
+        "the canister holds more than the cap allowed"
+    );
+}
+
+/// Names of calls that move cycles out of a canister or a wallet: the management canister's
+/// `deposit_cycles`, a cycles wallet's `wallet_send`, the cycles ledger's `withdraw`, the cycles
+/// minting canister's `notify_top_up`, and the Rust APIs that attach cycles to a call.
+const SENDS_CYCLES: [&str; 12] = [
+    "deposit_cycles",
+    "wallet_send",
+    "wallet_call",
+    "notify_top_up",
+    "provisional_top_up",
+    "with_cycles",
+    "call_with_payment",
+    "msg_cycles_",
+    "cycles_ledger",
+    "ManagementCanister",
+    "aaaaa-aa",
+    "rkp4c-7iaaa-aaaaa-aaaaq-cai",
+];
+
+fn sources_under(dir: &std::path::Path) -> Vec<(std::path::PathBuf, String)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(sources_under(&path));
+        } else if path
+            .extension()
+            .is_some_and(|e| e == "rs" || e == "did" || e == "toml")
+        {
+            let text = std::fs::read_to_string(&path).unwrap();
+            found.push((path, text));
+        }
+    }
+    found
+}
+
+#[test]
+fn nothing_in_the_blob_app_or_its_canister_can_send_cycles() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut sources = sources_under(&root.join("src"));
+    sources.extend(sources_under(&root.join("canister/blob")));
+    sources.push((
+        root.join("Cargo.toml"),
+        std::fs::read_to_string(root.join("Cargo.toml")).unwrap(),
+    ));
+    for (path, text) in &sources {
+        for call in SENDS_CYCLES {
+            assert!(
+                !text.contains(call),
+                "{} names {call:?}, which sends cycles",
+                path.display()
+            );
+        }
+    }
+    // The blob app calls only the blob canister, whose methods are these and none moves cycles.
+    let did = std::fs::read_to_string(root.join("canister/blob/blob.did")).unwrap();
+    let service = did.split_once("service :").unwrap().1;
+    let mut methods: Vec<&str> = service
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .filter_map(|line| line.split_once(" : (").map(|(name, _)| name))
+        .collect();
+    methods.sort_unstable();
+    assert_eq!(
+        methods,
+        [
+            "end",
+            "fetch",
+            "keep",
+            "list_records",
+            "list_records_certified",
+            "remove",
+            "set_permitted",
+            "set_record",
+            "status"
+        ]
+    );
+}
+
 /// Prints how long paid writes and reads take end to end on the canister backing, for choosing
 /// the write deadline: `cargo test --test canister_backing measure -- --ignored --nocapture`.
 /// A local `PocketIC` finalizes faster than mainnet, where an update takes about 2 s.

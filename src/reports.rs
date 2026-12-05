@@ -7,6 +7,7 @@ use rusqlite::{Connection, params};
 
 use crate::report::Report;
 
+/// The kept reports, through their own connection to the database file.
 pub struct Reports {
     db: Mutex<Connection>,
 }
@@ -68,7 +69,6 @@ impl Reports {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::BlobHash;
 
     const A: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
     const B: &str = "fcde2b2edba56bf408601fb721fe9b5c338d10ee429ea04fae5511b68fbf8fb9";
@@ -178,6 +178,5 @@ mod tests {
         assert_eq!(rows[2].0, "old");
         // The same database opens as holdings too, as the app does.
         crate::holdings::Holdings::open(&path).unwrap();
-        let _ = BlobHash::parse(A).unwrap();
     }
 }

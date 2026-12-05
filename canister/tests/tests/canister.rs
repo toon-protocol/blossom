@@ -38,6 +38,14 @@ fn principal(n: u8) -> Principal {
     Principal::self_authenticating([n])
 }
 
+/// `len` bytes that don't repeat in short runs, so a large blob can't compress into a small one.
+fn pseudo_random_bytes(len: usize) -> Vec<u8> {
+    (0u32..)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .take(len)
+        .collect()
+}
+
 impl Harness {
     fn new() -> Self {
         let pic = PocketIcBuilder::new().with_application_subnet().build();
@@ -172,10 +180,7 @@ fn an_oversize_holding_key_or_record_is_refused() {
 fn keeping_the_same_hash_twice_stores_the_bytes_once() {
     // Stable memory grows in 8 MiB buckets, so six copies of a ~1.9 MiB blob would have to
     // grow it if the bytes were stored again; one copy per hash must not.
-    let bytes: Vec<u8> = (0u32..)
-        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
-        .take(1_900_000)
-        .collect();
+    let bytes = pseudo_random_bytes(1_900_000);
     let h = Harness::new();
     h.keep(&bytes, "a").unwrap();
     let pages = h.stable_memory_pages();
@@ -279,10 +284,7 @@ fn the_bytes_survive_an_upgrade() {
 fn a_blob_just_under_2_mib_is_kept_and_fetched() {
     const SIZE: usize = 2 * 1024 * 1024 - 1024;
     let h = Harness::new();
-    let bytes: Vec<u8> = (0u32..)
-        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
-        .take(SIZE)
-        .collect();
+    let bytes = pseudo_random_bytes(SIZE);
 
     let cycles = h.pic.cycle_balance(h.canister);
     let t = Instant::now();

@@ -38,7 +38,11 @@ jobs:
       - run: cargo build --locked --target wasm32-unknown-unknown --release -p blob-canister
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The server binary is pinned and its sha256 is checked before it runs.
-      - run: echo "POCKET_IC_BIN=$(../scripts/fetch-pocket-ic.sh)" >> "$GITHUB_ENV"
+      # Assigned first: a failure inside `$(…)` would not fail `echo`, and an empty path would let
+      # the pocket-ic crate fetch an unpinned server itself.
+      - run: |
+          bin=$(../scripts/fetch-pocket-ic.sh)
+          echo "POCKET_IC_BIN=$bin" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
 
   # The image is built once and both suites run against that same image, which `publish` then pushes.

@@ -26,3 +26,8 @@ included.
 - The canister has its own workspace and lockfile under `canister/`, so the app's `gate` job never
   builds it and needs no Internet Computer tooling. Its tests run under PocketIC in a second CI job.
 - Agents work against a local network only; see `CLAUDE.md`.
+- The bytes are one unbounded value per hash in a `StableBTreeMap`. Measured under PocketIC with a
+  blob just under 2 MiB (`a_blob_just_under_2_mib_is_kept_and_fetched`): keeping it cost about
+  4.8 billion cycles, most of which is the charge for receiving a 2 MiB message, and stable memory
+  stayed at its first 8 MiB bucket per map (385 pages in all). That is good enough, so the layout
+  stays as it is; chunking the bytes is not needed at this size.

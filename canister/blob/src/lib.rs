@@ -22,8 +22,8 @@ const RECORDS_MEMORY: MemoryId = MemoryId::new(2);
 
 const HASH_LEN: usize = 32;
 /// A holding key and a record are small by design; the canister refuses anything larger.
-pub const MAX_HOLDING_KEY_LEN: usize = 1024;
-pub const MAX_RECORD_LEN: usize = 64 * 1024;
+const MAX_HOLDING_KEY_LEN: usize = 1024;
+const MAX_RECORD_LEN: usize = 64 * 1024;
 
 #[derive(CandidType, Deserialize, Debug, PartialEq, Eq)]
 pub enum KeepError {
@@ -37,23 +37,30 @@ type Bytes = StableBTreeMap<[u8; HASH_LEN], Blob, Memory>;
 /// The records, keyed by the hash followed by the holding key, so one hash's records are contiguous.
 type Records = StableBTreeMap<RecordKey, Blob, Memory>;
 
+/// Stores a newtype over `Vec<u8>` as its bytes, with no length bound.
+macro_rules! storable_as_bytes {
+    ($t:ty) => {
+        impl Storable for $t {
+            fn to_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+                std::borrow::Cow::Borrowed(&self.0)
+            }
+            fn into_bytes(self) -> Vec<u8> {
+                self.0
+            }
+            fn from_bytes(bytes: std::borrow::Cow<'_, [u8]>) -> Self {
+                Self(bytes.into_owned())
+            }
+            const BOUND: ic_stable_structures::storable::Bound =
+                ic_stable_structures::storable::Bound::Unbounded;
+        }
+    };
+}
+
 /// A byte string stored as itself, with no length bound.
 #[derive(Clone, Debug)]
 struct Blob(Vec<u8>);
 
-impl Storable for Blob {
-    fn to_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
-        std::borrow::Cow::Borrowed(&self.0)
-    }
-    fn into_bytes(self) -> Vec<u8> {
-        self.0
-    }
-    fn from_bytes(bytes: std::borrow::Cow<'_, [u8]>) -> Self {
-        Self(bytes.into_owned())
-    }
-    const BOUND: ic_stable_structures::storable::Bound =
-        ic_stable_structures::storable::Bound::Unbounded;
-}
+storable_as_bytes!(Blob);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct RecordKey(Vec<u8>);
@@ -67,19 +74,7 @@ impl RecordKey {
     }
 }
 
-impl Storable for RecordKey {
-    fn to_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
-        std::borrow::Cow::Borrowed(&self.0)
-    }
-    fn into_bytes(self) -> Vec<u8> {
-        self.0
-    }
-    fn from_bytes(bytes: std::borrow::Cow<'_, [u8]>) -> Self {
-        Self(bytes.into_owned())
-    }
-    const BOUND: ic_stable_structures::storable::Bound =
-        ic_stable_structures::storable::Bound::Unbounded;
-}
+storable_as_bytes!(RecordKey);
 
 struct State {
     permitted: StableCell<Blob, Memory>,
@@ -111,7 +106,7 @@ fn require_permitted() {
     }
 }
 
-fn hash_key(hash: &[u8]) -> Result<[u8; HASH_LEN], KeepError> {
+fn parse_hash(hash: &[u8]) -> Result<[u8; HASH_LEN], KeepError> {
     hash.try_into().map_err(|_| KeepError::BadHash)
 }
 
@@ -120,11 +115,11 @@ fn keep(
     hash: Vec<u8>,
     bytes: Vec<u8>,
     holding_key: String,
-    record: Vec<u8>,
+    holding_record: Vec<u8>,
 ) -> Result<(), KeepError> {
     require_permitted();
-    let hash = hash_key(&hash)?;
-    if holding_key.len() > MAX_HOLDING_KEY_LEN || record.len() > MAX_RECORD_LEN {
+    let hash = parse_hash(&hash)?;
+    if holding_key.len() > MAX_HOLDING_KEY_LEN || holding_record.len() > MAX_RECORD_LEN {
         return Err(KeepError::TooLarge);
     }
     if Sha256::digest(&bytes).as_slice() != hash {
@@ -135,7 +130,7 @@ fn keep(
             s.bytes.insert(hash, Blob(bytes));
         }
         s.records
-            .insert(RecordKey::new(&hash, &holding_key), Blob(record));
+            .insert(RecordKey::new(&hash, &holding_key), Blob(holding_record));
     });
     Ok(())
 }
@@ -143,14 +138,14 @@ fn keep(
 #[query]
 fn fetch(hash: Vec<u8>) -> Option<Vec<u8>> {
     require_permitted();
-    let hash = hash_key(&hash).ok()?;
+    let hash = parse_hash(&hash).ok()?;
     STATE.with_borrow(|s| s.bytes.get(&hash).map(|b| b.0))
 }
 
 #[update]
 fn end(hash: Vec<u8>, holding_key: String) -> bool {
     require_permitted();
-    let Ok(hash) = hash_key(&hash) else {
+    let Ok(hash) = parse_hash(&hash) else {
         return false;
     };
     STATE.with_borrow_mut(|s| {

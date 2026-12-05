@@ -9,8 +9,8 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use candid::{CandidType, Deserialize, Principal, decode_one, encode_args, encode_one};
 use ic_agent::Identity;
@@ -38,6 +38,7 @@ pub struct Canister {
     /// the app sends.
     pub url: String,
     sent: Arc<AtomicU64>,
+    calls: Calls,
     /// The PEM of the permitted identity, in a directory of its own.
     pub identity_file: PathBuf,
     _keys: tempfile::TempDir,
@@ -72,7 +73,7 @@ impl Canister {
         let id = pic.create_canister_on_subnet(Some(controller), None, subnet);
         pic.add_cycles(id, 100_000_000_000_000);
         pic.install_canister(id, wasm(), encode_one(permitted).unwrap(), Some(controller));
-        let (url, sent) = meter(&pic.make_live(None));
+        let (url, sent, calls) = meter(&pic.make_live(None));
         Self {
             pic,
             id,
@@ -80,6 +81,7 @@ impl Canister {
             permitted,
             url,
             sent,
+            calls,
             identity_file,
             _keys: keys,
         }
@@ -115,6 +117,32 @@ impl Canister {
     /// How many bytes the app has sent to the network so far, requests and their bodies included.
     pub fn bytes_sent(&self) -> u64 {
         self.sent.load(Ordering::SeqCst)
+    }
+
+    /// Every canister method the app has called so far, in order, with how: `"call"` for an
+    /// update call, which goes through consensus, or `"query"`, answered by one node.
+    pub fn calls(&self) -> Vec<(String, String)> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    /// Ends `key`'s holding on the blob hash `hash` (hex) behind the app's back, as the app would.
+    pub fn end(&self, hash: &str, key: &str) {
+        let arg = encode_args((hex::decode(hash).unwrap(), key)).unwrap();
+        let reply = self
+            .pic
+            .update_call(self.id, self.permitted, "end", arg)
+            .unwrap();
+        assert!(decode_one::<bool>(&reply).unwrap(), "no record to end");
+    }
+
+    /// Removes the blob hash `hash` (hex) and every record on it behind the app's back.
+    pub fn remove(&self, hash: &str) {
+        let arg = encode_one(hex::decode(hash).unwrap()).unwrap();
+        let reply = self
+            .pic
+            .update_call(self.id, self.permitted, "remove", arg)
+            .unwrap();
+        assert!(decode_one::<bool>(&reply).unwrap(), "no blob to remove");
     }
 
     /// Whether the canister holds bytes under the blob hash `hash` (hex), asked as the app would.
@@ -166,9 +194,12 @@ struct Page {
     next: Option<Vec<u8>>,
 }
 
-/// A loopback relay in front of the network at `upstream`: its address, and the count of bytes
-/// sent through it towards the network.
-fn meter(upstream: &reqwest::Url) -> (String, Arc<AtomicU64>) {
+/// The canister methods called through the relay: (request type, method name).
+type Calls = Arc<Mutex<Vec<(String, String)>>>;
+
+/// A loopback relay in front of the network at `upstream`: its address, the count of bytes sent
+/// through it towards the network, and the calls made through it.
+fn meter(upstream: &reqwest::Url) -> (String, Arc<AtomicU64>, Calls) {
     let target = format!(
         "{}:{}",
         upstream.host_str().unwrap(),
@@ -178,6 +209,8 @@ fn meter(upstream: &reqwest::Url) -> (String, Arc<AtomicU64>) {
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let sent = Arc::new(AtomicU64::new(0));
     let counted = sent.clone();
+    let calls = Calls::default();
+    let seen = calls.clone();
     std::thread::spawn(move || {
         for client in listener.incoming() {
             let (Ok(client), Ok(server)) = (client, TcpStream::connect(&target)) else {
@@ -186,25 +219,91 @@ fn meter(upstream: &reqwest::Url) -> (String, Arc<AtomicU64>) {
             let (client_back, server_back) =
                 (client.try_clone().unwrap(), server.try_clone().unwrap());
             let counted = counted.clone();
-            std::thread::spawn(move || pump(client, server, Some(&counted)));
-            std::thread::spawn(move || pump(server_back, client_back, None));
+            let mut reader = CallReader::new(seen.clone());
+            std::thread::spawn(move || {
+                pump(client, server, |chunk| {
+                    counted.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+                    reader.read(chunk);
+                });
+            });
+            std::thread::spawn(move || pump(server_back, client_back, |_| {}));
         }
     });
-    (url, sent)
+    (url, sent, calls)
 }
 
-/// Copies `from` to `to` until either side closes, adding what it copies to `counted`.
-fn pump(mut from: TcpStream, mut to: TcpStream, counted: Option<&AtomicU64>) {
+/// Copies `from` to `to` until either side closes, showing each chunk to `watch` first.
+fn pump(mut from: TcpStream, mut to: TcpStream, mut watch: impl FnMut(&[u8])) {
     let mut buffer = vec![0; 64 * 1024];
     while let Ok(n @ 1..) = from.read(&mut buffer) {
-        if let Some(counted) = counted {
-            counted.fetch_add(n as u64, Ordering::SeqCst);
-        }
+        watch(&buffer[..n]);
         if to.write_all(&buffer[..n]).is_err() {
             break;
         }
     }
     let _ = to.shutdown(Shutdown::Write);
+}
+
+/// Picks the calls out of one connection's requests. A request's CBOR body names its
+/// `request_type` (`call`, `query`, `read_state`) and then, for a call or query, its
+/// `method_name`, both as text keys with text values.
+struct CallReader {
+    calls: Calls,
+    /// Bytes not yet read past: a key or value may be cut between chunks.
+    pending: Vec<u8>,
+    request_type: Option<String>,
+}
+
+impl CallReader {
+    const REQUEST_TYPE: &[u8] = b"\x6crequest_type";
+    const METHOD_NAME: &[u8] = b"\x6bmethod_name";
+
+    fn new(calls: Calls) -> Self {
+        Self {
+            calls,
+            pending: Vec::new(),
+            request_type: None,
+        }
+    }
+
+    fn read(&mut self, chunk: &[u8]) {
+        self.pending.extend_from_slice(chunk);
+        let mut done = 0;
+        let mut at = 0;
+        while at < self.pending.len() {
+            let rest = &self.pending[at..];
+            let key = [Self::REQUEST_TYPE, Self::METHOD_NAME]
+                .into_iter()
+                .find(|key| rest.starts_with(key));
+            let Some(key) = key else {
+                at += 1;
+                continue;
+            };
+            let Some((value, used)) = text(&rest[key.len()..]) else {
+                break; // cut off: read it with the next chunk
+            };
+            if key == Self::REQUEST_TYPE {
+                self.request_type = Some(value);
+            } else if let Some(kind) = self.request_type.take() {
+                self.calls.lock().unwrap().push((kind, value));
+            }
+            at += key.len() + used;
+            done = at;
+        }
+        let keep_from = done.max(self.pending.len().saturating_sub(64));
+        self.pending.drain(..keep_from);
+    }
+}
+
+/// A CBOR text string at the start of `bytes` (shorter than 256 bytes), and how many bytes it took.
+fn text(bytes: &[u8]) -> Option<(String, usize)> {
+    let (len, start) = match *bytes.first()? {
+        head @ 0x60..=0x77 => (usize::from(head - 0x60), 1),
+        0x78 => (usize::from(*bytes.get(1)?), 2),
+        _ => return Some((String::new(), 0)),
+    };
+    let value = bytes.get(start..start + len)?;
+    Some((String::from_utf8_lossy(value).into_owned(), start + len))
 }
 
 fn wasm() -> Vec<u8> {

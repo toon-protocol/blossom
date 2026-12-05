@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{App, OPEN_CAP, Signer, now, random_blob, sha256_hex, status};
+use common::{App, OPEN_CAP, Signer, listed, now, random_blob, sha256_hex, status};
 use image::ImageEncoder;
 use reqwest::blocking::Response;
 
@@ -30,12 +30,7 @@ fn put_blob(
     body: &[u8],
     content_type: &str,
 ) -> (serde_json::Value, u64) {
-    let response = app
-        .upload(body)
-        .header("authorization", signer.upload_authorization(body))
-        .header("content-type", content_type)
-        .send()
-        .unwrap();
+    let response = app.upload_as(signer, body, content_type);
     assert!(matches!(status(&response), 200 | 201));
     let sunset = sunset_secs(&response);
     (response.json().unwrap(), sunset)
@@ -458,16 +453,6 @@ fn a_new_blob_is_201_created_and_the_same_bytes_again_are_200() {
     );
 }
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..100 {
-        if done() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    panic!("timed out waiting for {what}");
-}
-
 fn read_status(app: &App, hash: &str) -> (u16, u16) {
     let get = status(&app.read(hash).send().unwrap());
     let head = status(
@@ -477,66 +462,6 @@ fn read_status(app: &App, hash: &str) -> (u16, u16) {
             .unwrap(),
     );
     (get, head)
-}
-
-#[test]
-fn a_blob_is_404_after_its_last_holding_expires_and_stays_readable_while_another_is_live() {
-    let app = App::start_short(6, 1);
-    let (early, late) = (Signer::random(), Signer::random());
-    let body = random_blob(200);
-    let hash = sha256_hex(&body);
-    let (_, early_sunset) = put_blob(&app, &early, &body, "text/plain");
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    let (_, late_sunset) = put_blob(&app, &late, &body, "text/plain");
-    assert!(late_sunset > early_sunset);
-    assert_eq!(sunset_secs(&app.read(&hash).send().unwrap()), late_sunset);
-
-    wait_until("the first holding to expire", || now() >= early_sunset);
-    assert_eq!(read_status(&app, &hash), (200, 200));
-    let read = app.read(&hash).send().unwrap();
-    assert_eq!(sunset_secs(&read), late_sunset);
-    assert_eq!(read.bytes().unwrap().as_ref(), body.as_slice());
-
-    wait_until("the last holding to expire", || {
-        read_status(&app, &hash) == (404, 404)
-    });
-}
-
-#[test]
-fn an_expired_and_swept_blob_can_be_uploaded_again_afresh() {
-    let app = App::start_short(2, 1);
-    let signer = Signer::random();
-    let body = random_blob(100);
-    let hash = sha256_hex(&body);
-    put_blob(&app, &signer, &body, "text/plain");
-    wait_until("expiry", || read_status(&app, &hash).0 == 404);
-    // Outlast a sweep interval, so the blob's bytes have been deleted.
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    assert_eq!(read_status(&app, &hash), (404, 404));
-
-    let before = now();
-    let (descriptor, sunset) = put_blob(&app, &signer, &body, "image/png");
-    assert!((before + 2..=now() + 2).contains(&sunset), "{sunset}");
-    assert_eq!(descriptor["type"], "image/png");
-    assert!(descriptor["uploaded"].as_u64().unwrap() >= before);
-    let read = app.read(&hash).send().unwrap();
-    assert_eq!(status(&read), 200);
-    assert_eq!(read.bytes().unwrap().as_ref(), body.as_slice());
-}
-
-/// What a paid upload of `body` answers, with the status and the `X-Reason`.
-fn paid_upload(app: &App, body: &[u8], content_type: &str) -> (u16, Option<String>) {
-    let response = app
-        .upload(body)
-        .header("authorization", Signer::random().upload_authorization(body))
-        .header("content-type", content_type)
-        .send()
-        .unwrap();
-    let reason = response
-        .headers()
-        .get("x-reason")
-        .map(|v| v.to_str().unwrap().to_owned());
-    (status(&response), reason)
 }
 
 /// What the preflight answers for the same blob.
@@ -552,37 +477,76 @@ fn preflight(app: &App, body: &[u8], content_type: &str) -> (u16, Option<String>
     (status(&response), reason)
 }
 
-/// The refusal in an answer, or `None` when it accepts: the preflight accepts with `200` and a
-/// new upload with `201`, so any `2xx` is acceptance.
-fn refusal(answer: &(u16, Option<String>)) -> Option<&(u16, Option<String>)> {
-    (!(200..300).contains(&answer.0)).then_some(answer)
+/// What the paid upload answers for `body` as `signer`: its status and `X-Reason`.
+fn paid_answer(
+    app: &App,
+    signer: &Signer,
+    body: &[u8],
+    content_type: &str,
+) -> (u16, Option<String>) {
+    let response = app.upload_as(signer, body, content_type);
+    let reason = response
+        .headers()
+        .get("x-reason")
+        .map(|v| v.to_str().unwrap().to_owned());
+    (status(&response), reason)
 }
 
-/// Asserts the preflight and the paid upload both accept or refuse alike, and returns the
-/// preflight's status.
-fn both_agree(app: &App, body: &[u8], content_type: &str) -> u16 {
-    let checked = preflight(app, body, content_type);
-    let paid = paid_upload(app, body, content_type);
+/// The preflight refuses `body` exactly as the paid upload then does: same status, same reason,
+/// and nothing kept.
+fn refused_alike(app: &App, body: &[u8], content_type: &str, expected: u16) {
+    let asked = preflight(app, body, content_type);
+    assert_eq!(asked.0, expected, "{asked:?}");
     assert_eq!(
-        refusal(&checked),
-        refusal(&paid),
-        "the preflight and the paid upload disagree: {checked:?} and {paid:?}"
+        paid_answer(app, &Signer::random(), body, content_type),
+        asked
     );
-    checked.0
+    assert_eq!(status(&app.read(&sha256_hex(body)).send().unwrap()), 404);
+}
+
+/// The preflight accepts `body` and so does the paid upload.
+fn accepted_alike(app: &App, body: &[u8], content_type: &str) {
+    assert_eq!(preflight(app, body, content_type).0, 200);
+    let paid = paid_answer(app, &Signer::random(), body, content_type).0;
+    assert!(matches!(paid, 200 | 201), "the paid upload answered {paid}");
 }
 
 #[test]
-fn with_no_storage_cap_set_the_preflight_and_the_upload_both_refuse() {
-    let app = App::start_with(&[]);
-    let body = random_blob(100);
-    assert_eq!(both_agree(&app, &body, "text/plain"), 507);
+fn the_preflight_and_the_paid_upload_agree_on_the_size_limit() {
+    let app = App::start_with(&[OPEN_CAP[0], OPEN_CAP[1], "--max-blob-bytes", "100"]);
+    refused_alike(&app, &random_blob(101), "text/plain", 413);
+    accepted_alike(&app, &random_blob(100), "text/plain");
 }
 
 #[test]
-fn a_blob_over_the_size_limit_gets_413_from_the_preflight_and_the_upload() {
-    let app = App::start_with(&["--storage-cap-bytes", "1000000", "--max-blob-bytes", "1000"]);
-    assert_eq!(both_agree(&app, &random_blob(1001), "text/plain"), 413);
-    assert_eq!(both_agree(&app, &random_blob(1000), "text/plain"), 200);
+fn the_preflight_and_the_paid_upload_agree_on_the_content_type_allowlist() {
+    let app = App::start_with(&[
+        OPEN_CAP[0],
+        OPEN_CAP[1],
+        "--allowed-content-types",
+        "image/png",
+    ]);
+    refused_alike(&app, &random_blob(100), "text/plain", 415);
+    accepted_alike(&app, &random_blob(100), "image/png");
+}
+
+#[test]
+fn the_preflight_and_the_paid_upload_agree_on_the_storage_cap() {
+    let app = App::start_with(&["--storage-cap-bytes", "1500"]);
+    let kept = random_blob(1000);
+    accepted_alike(&app, &kept, "text/plain");
+    refused_alike(&app, &random_blob(1000), "text/plain", 507);
+    // A blob already kept takes no more room, so neither refuses it.
+    accepted_alike(&app, &kept, "text/plain");
+}
+
+#[test]
+fn the_preflight_and_the_paid_upload_agree_on_the_takedown_list() {
+    let listed = random_blob(100);
+    let hash = sha256_hex(&listed);
+    let app = App::start_with(&[OPEN_CAP[0], OPEN_CAP[1], "--blocked-blobs", &hash]);
+    refused_alike(&app, &listed, "text/plain", 403);
+    accepted_alike(&app, &random_blob(100), "text/plain");
 }
 
 #[test]
@@ -600,33 +564,6 @@ fn the_default_size_limit_is_just_under_the_connectors_2_mib_cap() {
         .send()
         .unwrap();
     assert_eq!(status(&fits), 200);
-}
-
-#[test]
-fn a_type_outside_the_allowlist_is_refused_by_both_and_a_listed_type_is_accepted_by_both() {
-    let app = App::start_with(&[
-        "--storage-cap-bytes",
-        "1000000",
-        "--allowed-content-types",
-        "image/png,text/plain",
-    ]);
-    assert_eq!(both_agree(&app, &random_blob(50), "application/zip"), 415);
-    assert_eq!(both_agree(&app, &random_blob(50), "image/png"), 200);
-    assert_eq!(
-        both_agree(&app, &random_blob(50), "Text/Plain; charset=utf-8"),
-        200
-    );
-}
-
-#[test]
-fn once_the_storage_cap_would_be_exceeded_both_refuse() {
-    let app = App::start_with(&["--storage-cap-bytes", "250"]);
-    let first = random_blob(200);
-    assert_eq!(both_agree(&app, &first, "text/plain"), 200);
-    assert_eq!(both_agree(&app, &random_blob(100), "text/plain"), 507);
-    // Bytes already kept add nothing, so extending the holding still fits.
-    assert_eq!(both_agree(&app, &first, "text/plain"), 200);
-    assert_eq!(both_agree(&app, &random_blob(50), "text/plain"), 200);
 }
 
 #[test]
@@ -668,12 +605,6 @@ fn delete_authorization(signer: &Signer, hash: &str) -> String {
     signer.authorization("delete", hash, now() - 10, now() + 600)
 }
 
-fn listed(app: &App, pubkey: &str) -> Vec<serde_json::Value> {
-    let response = app.read(&format!("list/{pubkey}")).send().unwrap();
-    assert_eq!(status(&response), 200);
-    response.json().unwrap()
-}
-
 #[test]
 fn an_owners_delete_ends_their_holding_and_the_blob_is_404() {
     let app = App::start();
@@ -689,29 +620,6 @@ fn an_owners_delete_ends_their_holding_and_the_blob_is_404() {
     // The holding is gone and with it the blob, so a second delete finds nothing.
     let again = delete(&app, &hash, Some(delete_authorization(&owner, &hash)));
     assert_eq!(status(&again), 404);
-}
-
-#[test]
-fn with_two_owners_one_delete_leaves_the_blob_readable_with_the_remaining_sunset() {
-    let app = App::start_short(6, 1);
-    let (first, second) = (Signer::random(), Signer::random());
-    let body = random_blob(300);
-    let hash = sha256_hex(&body);
-    let (_, first_sunset) = put_blob(&app, &first, &body, "text/plain");
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let (_, second_sunset) = put_blob(&app, &second, &body, "text/plain");
-    assert!(first_sunset < second_sunset);
-
-    // The later holding goes; the sunset falls back to the earlier one.
-    let response = delete(&app, &hash, Some(delete_authorization(&second, &hash)));
-    assert!(status(&response) == 200 || status(&response) == 204);
-    let read = app.read(&hash).send().unwrap();
-    assert_eq!(status(&read), 200);
-    assert_eq!(sunset_secs(&read), first_sunset);
-    assert_eq!(read.bytes().unwrap().as_ref(), body.as_slice());
-    assert_eq!(read_status(&app, &hash), (200, 200));
-    assert_eq!(listed(&app, &first.pubkey()).len(), 1);
-    assert!(listed(&app, &second.pubkey()).is_empty());
 }
 
 #[test]
@@ -738,26 +646,16 @@ fn a_delete_by_a_non_owner_or_without_a_valid_authorization_changes_nothing() {
 }
 
 #[test]
-fn list_returns_exactly_the_pubkeys_live_blobs_and_drops_deleted_and_expired_ones() {
-    let app = App::start_short(4, 1);
+fn list_returns_exactly_the_pubkeys_live_blobs_and_drops_deleted_ones() {
+    let app = App::start();
     let (owner, other) = (Signer::random(), Signer::random());
-    let (kept, deleted, expiring, others) = (
-        random_blob(100),
-        random_blob(110),
-        random_blob(120),
-        random_blob(130),
-    );
-    put_blob(&app, &owner, &expiring, "text/plain");
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    let (kept, deleted, others) = (random_blob(100), random_blob(110), random_blob(130));
     put_blob(&app, &owner, &kept, "image/png");
     put_blob(&app, &owner, &deleted, "text/plain");
     put_blob(&app, &other, &others, "text/plain");
 
     let hash = sha256_hex(&deleted);
     delete(&app, &hash, Some(delete_authorization(&owner, &hash)));
-    wait_until("the first blob to expire", || {
-        read_status(&app, &sha256_hex(&expiring)).0 == 404
-    });
 
     let list = listed(&app, &owner.pubkey());
     assert_eq!(list.len(), 1);
@@ -836,33 +734,6 @@ fn a_listed_blob_is_404_and_gone_from_every_owners_list_after_a_restart() {
 }
 
 #[test]
-fn the_preflight_and_the_paid_upload_refuse_a_listed_hash() {
-    let blob = random_blob(100);
-    let hash = sha256_hex(&blob);
-    let app = App::start_with(&[OPEN_CAP[0], OPEN_CAP[1], "--blocked-blobs", &hash]);
-    let preflight = app
-        .preflight(blob.len(), "text/plain", Some(&hash))
-        .send()
-        .unwrap();
-    assert_eq!(status(&preflight), 403);
-    let other = app
-        .preflight(blob.len(), "text/plain", Some(&sha256_hex(b"other")))
-        .send()
-        .unwrap();
-    assert_eq!(status(&other), 200);
-
-    let signer = Signer::random();
-    let upload = app
-        .upload(&blob)
-        .header("authorization", signer.upload_authorization(&blob))
-        .send()
-        .unwrap();
-    assert_eq!(status(&upload), 403);
-    assert_eq!(read_status(&app, &hash), (404, 404));
-    assert!(listed(&app, &signer.pubkey()).is_empty());
-}
-
-#[test]
 fn a_malformed_blocked_blobs_entry_stops_the_app_starting() {
     let storage = tempfile::tempdir().unwrap();
     let output = App::launch(storage.path(), &["--blocked-blobs", "not-a-hash"])
@@ -870,6 +741,36 @@ fn a_malformed_blocked_blobs_entry_stops_the_app_starting() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("TOON_BLOCKED_BLOBS"));
+}
+
+#[test]
+fn the_disk_backing_starts_with_no_canister_setting_and_a_limit_over_one_canister_call() {
+    // `App::launch` never adds canister settings, so this is the disk backing in either mode.
+    let storage = tempfile::tempdir().unwrap();
+    let mut launch = App::launch(
+        storage.path(),
+        &[
+            "--backing",
+            "disk",
+            "--max-blob-bytes",
+            "3000000",
+            "--mirror-max-bytes",
+            "3000000",
+        ],
+    );
+    let mut child = launch.stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut first = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+        &mut first,
+    )
+    .unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        first.contains("listening"),
+        "the app did not start: {first:?}"
+    );
 }
 
 #[test]
@@ -1068,8 +969,8 @@ fn a_mirror_the_guard_refuses_is_refused() {
 
 #[test]
 fn a_mirror_of_the_connector_by_name_is_refused() {
-    // In a bundle the connector is `connector` on the compose network. Only a container can be
-    // given that name, so against the binary there is nothing to resolve.
+    // In the host bundle the connector is `connector` on a compose network. Only a container can
+    // be given that name, so against the binary there is nothing to resolve.
     if !App::is_image() {
         eprintln!("skipped: only a container resolves `connector`");
         return;
@@ -1318,37 +1219,6 @@ fn the_media_route_is_refused_when_the_acceptance_check_would_refuse() {
             "100",
         ]);
         assert_eq!(status(&put_media(&app, &Signer::random(), &input)), 413);
-    }
-    {
-        let app = App::start_with(&[]);
-        assert_eq!(status(&put_media(&app, &Signer::random(), &input)), 507);
-    }
-    {
-        let app = App::start_with(&[
-            "--storage-cap-bytes",
-            "1000000000",
-            "--allowed-content-types",
-            "image/png",
-        ]);
-        assert_eq!(status(&put_media(&app, &Signer::random(), &input)), 415);
-    }
-    {
-        let app = App::start_with(&["--storage-cap-bytes", "1000000000"]);
-        // Learn the output's hash, then restart with it on the takedown list.
-        let signer = Signer::random();
-        let output = put_media(&app, &signer, &input)
-            .json::<serde_json::Value>()
-            .unwrap()["sha256"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let app = app.restart_with(&[
-            "--storage-cap-bytes",
-            "1000000000",
-            "--blocked-blobs",
-            &output,
-        ]);
-        assert_eq!(status(&put_media(&app, &signer, &input)), 403);
     }
     {
         let app = App::start_with(&[

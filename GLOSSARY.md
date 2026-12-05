@@ -11,12 +11,13 @@ This app: the one that keeps paid blobs and serves them by hash.
 _Avoid_: Blob server, Blossom server, media server, store
 
 **Bundle**:
-One connector and one or more TOON apps behind it, stood up by one compose file. Every app runs
-in a bundle of its own or in one shared with others, unchanged.
+One connector and the TOON apps behind it, stood up together. The blob app ships no bundle of its
+own: it runs behind another app's connector.
 _Avoid_: Stack, deployment
 
 **Shared edge**:
-Running the blob app behind another bundle's connector, with its own connector off.
+The external network (`edge-blossom`) the host bundle's connector delivers to the blob app on. It
+is no longer a mode.
 _Avoid_: Shared connector mode, co-hosting
 
 **Store**:
@@ -33,6 +34,18 @@ _Avoid_: File, attachment, media, upload (as a noun)
 One owner's paid claim on a blob, with its own expiry. A blob's bytes are kept while any holding
 on it is live.
 _Avoid_: Lease, pin, copy, subscription
+
+**Keeping**:
+What the blob app keeps and for how long: the module that owns blob bytes, holdings, takedowns and
+the write lock, and offers accepting a paid blob, ending a holding, takedown, sweep, blob read, list
+and preflight. Every operation takes the current time.
+_Avoid_: Store, storage layer
+
+**Backing**:
+Where the blob app keeps blob bytes, under Keeping: either the **disk backing** (files on the
+server, with the holdings database as the only record) or the **canister backing** (the blob
+canister, which also keeps a copy of each holding). Nothing above Keeping knows which is in use.
+_Avoid_: Store, storage backend, provider
 
 **Owner**:
 The Nostr pubkey that signed the upload authorization behind a holding; the only party who may

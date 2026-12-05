@@ -1,8 +1,6 @@
 //! The public port: free blob reads (BUD-01), free reports (BUD-09), open CORS, and `403` for
 //! paid paths.
 
-use std::sync::PoisonError;
-
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -11,14 +9,13 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer, ExposeHeaders};
 
-use crate::acceptance::{self, Candidate};
+use crate::acceptance::Candidate;
 use crate::auth::Authorization;
 use crate::descriptor::Descriptor;
 use crate::error::ApiError;
 use crate::hash::BlobHash;
 use crate::state::{SharedState, now};
 use crate::sunset::{SUNSET, sunset_value};
-use crate::sweep::collect_unheld;
 
 /// The paid paths: a `PUT` to any of them on the public port is refused.
 const PAID_PATHS: [&str; 3] = ["/upload", "/mirror", "/media"];
@@ -73,13 +70,14 @@ async fn preflight(
         .ok_or_else(|| ApiError::BadRequest("X-Content-Length is not a number".into()))?;
     let candidate = Candidate {
         size,
-        content_type: acceptance::declared_type(&headers, "x-content-type"),
+        content_type: crate::headers::declared_type(&headers, "x-content-type"),
         hash: Some(
-            acceptance::claimed_hash(&headers)?
+            crate::headers::claimed_hash(&headers)?
                 .ok_or_else(|| ApiError::BadRequest("X-SHA-256 is required".into()))?,
         ),
     };
-    tokio::task::spawn_blocking(move || acceptance::check(&state, &candidate, now()))
+    let at = now();
+    tokio::task::spawn_blocking(move || state.keeping.preflight(&candidate, at))
         .await
         .map_err(ApiError::internal)??;
     Ok(StatusCode::OK)
@@ -110,35 +108,8 @@ async fn delete_blob(
             "invalid authorization: no x tag for this blob".into(),
         ));
     }
-    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-        let _writing = state
-            .write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !state
-            .holdings
-            .end_holding(&hash, authorization.owner(), at)
-            .map_err(ApiError::internal)?
-        {
-            // A blob no one holds is not here to delete; one held only by others is not yours.
-            if state
-                .holdings
-                .live_blob(&hash, at)
-                .map_err(ApiError::internal)?
-                .is_none()
-            {
-                return Err(ApiError::NotFound);
-            }
-            return Err(ApiError::Forbidden(
-                "you hold nothing on this blob, so you cannot delete it".into(),
-            ));
-        }
-        // The holding is ended and reads already 404, so a failed collection is the sweep's to
-        // retry, not a failed delete.
-        if let Err(e) = collect_unheld(&state, at) {
-            eprintln!("collecting unheld blobs after a delete failed: {e}");
-        }
-        Ok(())
+    tokio::task::spawn_blocking(move || {
+        state.keeping.end_holding(&hash, authorization.owner(), at)
     })
     .await
     .map_err(ApiError::internal)??;
@@ -175,12 +146,12 @@ async fn list_blobs(
         .transpose()?;
     let pubkey = pubkey.to_ascii_lowercase();
     let public_url = state.config.public_url().to_owned();
+    let at = now();
     let blobs = tokio::task::spawn_blocking(move || {
-        state.holdings.list(&pubkey, now(), cursor.as_ref(), limit)
+        state.keeping.list(&pubkey, at, cursor.as_ref(), limit)
     })
     .await
-    .map_err(ApiError::internal)?
-    .map_err(ApiError::internal)?;
+    .map_err(ApiError::internal)??;
     Ok(Json(
         blobs
             .into_iter()
@@ -209,20 +180,10 @@ async fn read_blob(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let hash = parse_name(&name).ok_or(ApiError::NotFound)?;
-    let lookup_state = state.clone();
-    let lookup_hash = hash.clone();
-    let info =
-        tokio::task::spawn_blocking(move || lookup_state.holdings.live_blob(&lookup_hash, now()))
-            .await
-            .map_err(ApiError::internal)?
-            .map_err(ApiError::internal)?
-            .ok_or(ApiError::NotFound)?;
-    let bytes = tokio::fs::read(state.files.path(&hash))
+    let at = now();
+    let (info, bytes) = tokio::task::spawn_blocking(move || state.keeping.read(&hash, at))
         .await
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => ApiError::NotFound,
-            _ => ApiError::internal(e),
-        })?;
+        .map_err(ApiError::internal)??;
 
     let total = bytes.len() as u64;
     let (status, body, content_range) = match requested_range(&headers, total) {

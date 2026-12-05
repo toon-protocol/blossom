@@ -30,7 +30,7 @@ Media optimization strips metadata and re-encodes, and keeps only the output. Th
 never stored. Optimizing must finish within `TOON_BLOB_MEDIA_DEADLINE_MS` (default 5 seconds,
 well inside the connector's packet deadline); slower work is refused `504` with an `R00` reason.
 Mirror fetches only public `https` addresses, checked on the resolved address and on every redirect,
-so it can never reach a service on the bundle's internal network.
+so it can never reach a service on the host bundle's internal network.
 
 ### Free, on the public host
 
@@ -95,31 +95,58 @@ operator reads them with a `sqlite3` outside it, against the volume's copy of th
 A content-addressed directory on a named volume, with metadata in SQLite. No S3 server until there
 is a second box; then Garage or SeaweedFS, not MinIO.
 
+### Canister backing
+
+Instead of the disk, the blob app can keep blob bytes, and a copy of each holding, in a blob
+canister on the Internet Computer ([ADR 0004](docs/adr/0004-the-blob-app-can-keep-its-bytes-in-a-canister.md)).
+The holdings database stays on the volume as a working copy, and a fresh server pointed at the same
+canister rebuilds it. Nothing changes for clients. Disk is the default.
+
+An unfunded canister is frozen and then deleted with every blob in it, so someone has to keep it
+topped up. The server is still in the path: reads go through the blob app. Writes take around two
+seconds, against milliseconds on disk. Creating, funding and upgrading the canister are operator
+steps, done by hand: [`docs/canister-backing-runbook.md`](docs/canister-backing-runbook.md), which
+also gives the cost (about $13.40 per GiB per year and $0.28 per 100 MiB uploaded, as of
+2026-12-04 on a 13-node subnet).
+
+| Setting (flag) | Default | What it does |
+| --- | --- | --- |
+| `TOON_BLOB_BACKING` (`--backing`) | `disk` | `disk` or `canister`. |
+| `TOON_BLOB_CANISTER_ID` (`--canister-id`) | none, needed with `canister` | The blob canister's id. |
+| `TOON_BLOB_IC_URL` (`--ic-url`) | none, needed with `canister` | The network address: `https://icp-api.io` for mainnet. Only a loopback address is trusted to state its own root key. |
+| `TOON_BLOB_IC_IDENTITY_FILE` (`--ic-identity-file`) | none, needed with `canister` | Path of the PEM key file (secp256k1 or Ed25519) of the identity the canister permits. Always a mounted file, never a value in the environment. |
+| `TOON_BLOB_CANISTER_WRITE_DEADLINE_MS` (`--canister-write-deadline-ms`) | `3000` | How long a paid write may take, waiting for other writes included. Past it: `504` with `R00`, nothing recorded. |
+| `TOON_BLOB_CYCLES_WARNING_DAYS` (`--cycles-warning-days`) | `120` | A warning is logged at startup and after every sweep when the cycles balance covers fewer than this many days of holding the bytes held now: a 90-day freezing threshold plus 30 days to top up. The days are an estimate at a fixed storage rate. |
+| `TOON_BLOB_CYCLES_WARNING_LEVEL` (`--cycles-warning-level`) | none | Optional: a fixed balance, in cycles, below which a warning is logged too. |
+
+With the canister backing, `TOON_BLOB_MAX_BLOB_BYTES` and `TOON_MIRROR_MAX_BYTES` may be at most
+2,027,520 bytes (one canister call), and `TOON_BLOB_STORAGE_CAP_BYTES` should sit below the
+canister's 500 GiB. Startup is refused when a setting is missing or too big, the key file can't be
+read, or the canister can't be reached or doesn't permit the identity. Each sweep
+(`TOON_BLOB_SWEEP_INTERVAL_SECS`) also checks the database against the canister and logs its
+cycles balance and about how many days it lasts.
+
+`blossom copy-to-canister`, with the canister settings, copies every live blob and its holdings from
+a disk deployment into the canister. It is safe to run again and deletes nothing.
+
 ## Deployment
 
-Two modes, the same as the store's:
+The blob app ships no bundle of its own (ADR 0005). `deploy/docker-compose.yml` has one service,
+`blossom`, which joins the external `edge-blossom` network with the alias `blossom` and publishes no
+ports. The host bundle's connector creates that network and delivers to `blossom:3001`; its
+`connector.toml` and Caddyfile carry the blob app's routes and public host. Blobs are kept on the
+named volume `blob_data`. `tests/deploy_guard.rs` checks this file. The canister backing's settings
+are in it too, commented out, with the identity key file mounted read-only; the runbook says how
+to turn them on.
 
-- **Its own bundle**: `deploy/docker-compose.yml` stands up a connector (on an immutable pin of the
-  stock image), the blob app and Caddy. Its read-only `deploy/connector.toml` carries the three
-  routes at their devnet prices, each pointing at its handler on the write port. Blobs are kept on
-  the named volume `blob_data`. Only Caddy publishes ports; the write port is never published, and
-  `deploy/Caddyfile` proxies only the public port's methods and paths (and `/ilp` to the connector).
-- **Shared edge**: `deploy/docker-compose.shared-edge.yml` turns the blob app's own connector (and
-  Caddy) off and joins an `edge-blossom` network, leaving the blob app's image and settings alone.
-  The host bundle's connector joins that network, and its `connector.toml` and Caddyfile carry the
-  blob app's routes and public host.
-
-`tests/deploy_guard.rs` checks these files.
-
-On the devnet host the blob app runs in shared-edge mode from a checkout at `/root/blossom`, behind
-the relay's connector (the devnet's one connector, which carries the three routes) and the edge
-at `blossom.devnet.toonprotocol.dev`, which fronts the public port. `deploy/.env` there sets
-`DOMAIN`, `STORAGE_CAP_BYTES` and `COMPOSE_FILE=docker-compose.yml:docker-compose.shared-edge.yml`.
-`deploy/auto-apply.sh`, run every 5 minutes by `toon-auto-apply-blossom.timer`, fast-forwards to
-`main`, pulls and runs `up -d`, then checks that the app accepts connections on its public port. A
-merge here is live within one tick; a new `:release` image alone is picked up on the next merge.
-
-The blob app runs unchanged in either mode.
+On the devnet host the blob app runs from a checkout at `/root/blossom`, behind the relay's
+connector (the devnet's one connector, which carries the three routes) and the edge at
+`blossom.devnet.toonprotocol.dev`, which fronts the public port. `deploy/.env` there needs only
+`DOMAIN` and `STORAGE_CAP_BYTES`. `deploy/auto-apply.sh`, run every 5 minutes by
+`toon-auto-apply-blossom.timer`, fast-forwards to `main`, pulls and runs `docker compose -f
+docker-compose.yml up -d` (ignoring any `COMPOSE_FILE`), then checks that the app accepts
+connections on its public port. A merge here is live within one tick; a new `:release` image alone
+is picked up on the next merge.
 
 ## Build and release
 

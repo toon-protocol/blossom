@@ -38,6 +38,14 @@ impl BlobFiles {
         self.blobs.join(&hash.as_str()[..2]).join(hash.as_str())
     }
 
+    /// Reads the blob's bytes.
+    ///
+    /// # Errors
+    /// Fails on an I/O error, [`io::ErrorKind::NotFound`] when the bytes are gone.
+    pub fn get(&self, hash: &BlobHash) -> io::Result<Vec<u8>> {
+        fs::read(self.path(hash))
+    }
+
     /// Writes `bytes` atomically: to a temporary file, synced and re-read to verify its hash, then
     /// renamed into place. A reader never sees a partial or mismatched blob.
     ///
@@ -56,6 +64,25 @@ impl BlobFiles {
         }
         file.persist(&dest).map_err(|e| e.error)?;
         Ok(())
+    }
+
+    /// The bytes and the number of blobs on disk.
+    ///
+    /// # Errors
+    /// Fails on an I/O error reading the blob directories.
+    pub fn status(&self) -> io::Result<crate::backing::BackingStatus> {
+        let mut status = crate::backing::BackingStatus {
+            bytes_held: 0,
+            blob_count: 0,
+            cycles: None,
+        };
+        for prefix in fs::read_dir(&self.blobs)? {
+            for blob in fs::read_dir(prefix?.path())? {
+                status.bytes_held += blob?.metadata()?.len();
+                status.blob_count += 1;
+            }
+        }
+        Ok(status)
     }
 
     /// Deletes the blob's bytes; a blob already gone is not an error.

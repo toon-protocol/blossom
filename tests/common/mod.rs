@@ -6,15 +6,23 @@
 //! is held to every test the binary is.
 //! The harness acts as the connector on the write port (it writes the payment statement itself)
 //! and as a Blossom client on the public port.
+//!
+//! Set `BLOSSOM_TEST_BACKING=canister` to run the same suite on the canister backing: every app
+//! the suite starts then gets its own blob canister on a local `PocketIC` (see [`canister`]).
 
 #![allow(dead_code)]
 
+pub mod canister;
+
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -22,6 +30,55 @@ use k256::schnorr::SigningKey;
 use k256::schnorr::signature::hazmat::PrehashSigner;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use sha2::{Digest, Sha256};
+
+// Not every test file uses every helper.
+#[allow(unused_imports)]
+pub use canister::{Canister, canister_mode, canister_only};
+
+/// How long [`poll`] waits before it fails.
+const POLL_LIMIT: Duration = Duration::from_secs(30);
+
+/// Asks `check` every 50 ms until it gives a value, failing with `failure()` after 30 s.
+pub fn poll<T>(failure: impl Fn() -> String, mut check: impl FnMut() -> Option<T>) -> T {
+    let started = Instant::now();
+    loop {
+        if let Some(found) = check() {
+            return found;
+        }
+        assert!(started.elapsed() < POLL_LIMIT, "{}", failure());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits until `check` holds, failing with `what` after 30 s.
+pub fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    poll(|| what.to_owned(), || check().then_some(()));
+}
+
+/// Every file under `dir` by path, read whole, but for the database's shared-memory index
+/// (`-shm`): any reader of a database, the app's own included, updates it, and it holds no data.
+pub fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(snapshot(&path));
+        } else if !path.to_string_lossy().ends_with("-shm") {
+            found.insert(path.clone(), std::fs::read(&path).unwrap_or_default());
+        }
+    }
+    found
+}
+
+/// The descriptors `GET /list/<rest>` answers, where `rest` is a pubkey and any query.
+pub fn listed(app: &App, rest: &str) -> Vec<serde_json::Value> {
+    let response = app.read(&format!("list/{rest}")).send().unwrap();
+    assert_eq!(status(&response), 200);
+    response.json().unwrap()
+}
+
+/// The write deadline an app on the canister backing gets unless a test sets its own.
+pub const TEST_WRITE_DEADLINE_MS: &str = "30000";
 
 /// A storage cap large enough that no test reaches it.
 pub const OPEN_CAP: [&str; 2] = ["--storage-cap-bytes", "1000000000"];
@@ -36,6 +93,11 @@ pub struct App {
     launch: Launch,
     // Only `restart_with` takes it, to hand it to the next app.
     storage: Option<tempfile::TempDir>,
+    // In canister mode, the canister the app keeps its blobs in; handed over like `storage`, and
+    // shared with any app started beside this one.
+    canister: Option<Arc<Canister>>,
+    // Every line the app has written to its log (stderr) so far.
+    log: Arc<Mutex<Vec<String>>>,
 }
 
 impl App {
@@ -52,6 +114,55 @@ impl App {
     /// The app with exactly `settings` as its limits (and no storage cap unless they give one).
     pub fn start_with(settings: &[&str]) -> Self {
         Self::spawn(3600, 3600, settings)
+    }
+
+    /// An app with a short retention period and sweep interval, and exactly `settings`.
+    pub fn start_short_with(retention_secs: u32, sweep_secs: u32, settings: &[&str]) -> Self {
+        Self::spawn(retention_secs, sweep_secs, settings)
+    }
+
+    /// The lines the app has logged so far.
+    pub fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+
+    /// The index of the first line logged at or after line `from` that `matches`, waiting up to
+    /// 30 s for it.
+    pub fn wait_for_log(&self, from: usize, matches: impl Fn(&str) -> bool) -> usize {
+        let found = poll(
+            || {
+                format!(
+                    "no matching line logged; the log was:\n{}",
+                    self.log().join("\n")
+                )
+            },
+            || self.log().iter().skip(from).position(|line| matches(line)),
+        );
+        from + found
+    }
+
+    /// The app on the disk backing even in canister mode, with exactly `settings` as its limits:
+    /// a deployment to copy into a canister.
+    pub fn start_on_disk(settings: &[&str]) -> Self {
+        Self::spawn_in(tempfile::tempdir().unwrap(), None, 3600, 3600, settings)
+    }
+
+    /// [`App::start_on_disk`] with a retention period of `retention_secs`.
+    pub fn start_on_disk_short(retention_secs: u32, settings: &[&str]) -> Self {
+        Self::spawn_in(
+            tempfile::tempdir().unwrap(),
+            None,
+            retention_secs,
+            3600,
+            settings,
+        )
+    }
+
+    /// Stops this app and starts another on the same storage, keeping its blobs in `canister`.
+    pub fn restart_on(mut self, canister: Canister, settings: &[&str]) -> Self {
+        let storage = self.storage.take().unwrap();
+        drop(self);
+        Self::spawn_in(storage, Some(Arc::new(canister)), 3600, 3600, settings)
     }
 
     /// A `HEAD /upload` on the public port, with the headers a client would send.
@@ -75,8 +186,39 @@ impl App {
     /// Stops this app and starts another on the same storage with `settings`.
     pub fn restart_with(mut self, settings: &[&str]) -> Self {
         let storage = self.storage.take().unwrap();
+        let canister = self.canister.take();
         drop(self);
-        Self::spawn_in(storage, 3600, 3600, settings)
+        Self::spawn_in(storage, canister, 3600, 3600, settings)
+    }
+
+    /// Stops this app and starts another with `settings` on a fresh storage directory, pointed at
+    /// the same canister: the server-loss case.
+    pub fn restart_fresh(mut self, settings: &[&str]) -> Self {
+        let canister = self.canister.take();
+        drop(self);
+        Self::spawn_in(tempfile::tempdir().unwrap(), canister, 3600, 3600, settings)
+    }
+
+    /// A second app with `settings` on its own fresh storage directory, keeping its blobs in the
+    /// same canister as this one: a writer behind this app's back.
+    pub fn start_beside(&self, settings: &[&str]) -> Self {
+        Self::spawn_in(
+            tempfile::tempdir().unwrap(),
+            self.canister.clone(),
+            3600,
+            3600,
+            settings,
+        )
+    }
+
+    /// The canister this app keeps its blobs in, in canister mode.
+    pub fn canister(&self) -> Option<&Canister> {
+        self.canister.as_deref()
+    }
+
+    /// The storage directory the app was started on.
+    pub fn storage(&self) -> &Path {
+        self.storage.as_ref().unwrap().path()
     }
 
     /// Whether the suite runs against an image, where `connector` resolves as it does in a bundle.
@@ -87,6 +229,7 @@ impl App {
     fn spawn(retention_secs: u32, sweep_secs: u32, settings: &[&str]) -> Self {
         Self::spawn_in(
             tempfile::tempdir().unwrap(),
+            canister_mode().then(|| Arc::new(Canister::start())),
             retention_secs,
             sweep_secs,
             settings,
@@ -114,17 +257,37 @@ impl App {
 
     fn spawn_in(
         storage: tempfile::TempDir,
+        canister: Option<Arc<Canister>>,
         retention_secs: u32,
         sweep_secs: u32,
         settings: &[&str],
     ) -> Self {
         let mut launch = Self::launch(storage.path(), settings);
+        if let Some(canister) = &canister {
+            launch.args(canister.settings());
+            // A paid write's deadline is set for mainnet, not for a loaded test runner: only the
+            // tests about the deadline set a short one.
+            if !settings.contains(&"--canister-write-deadline-ms") {
+                launch.args(["--canister-write-deadline-ms", TEST_WRITE_DEADLINE_MS]);
+            }
+        }
         let mut child = launch
             .args(["--retention-secs", &retention_secs.to_string()])
             .args(["--sweep-interval-secs", &sweep_secs.to_string()])
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let collected = Arc::clone(&log);
+        std::thread::spawn(move || {
+            for line in stderr.lines().map_while(Result::ok) {
+                // Echoed so a failing test still shows what the app logged.
+                eprintln!("{line}");
+                collected.lock().unwrap().push(line);
+            }
+        });
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let mut address = |prefix: &str| {
             let line = lines.next().unwrap().unwrap();
@@ -138,7 +301,9 @@ impl App {
             client: Client::new(),
             child,
             storage: Some(storage),
+            canister,
             launch,
+            log,
         }
     }
 
@@ -150,6 +315,15 @@ impl App {
             .header("x-toon-amount", "1010")
             .header("x-toon-chain", "evm:31337")
             .body(body.to_vec())
+    }
+
+    /// A paid upload of `body` as `signer`, stating `content_type`.
+    pub fn upload_as(&self, signer: &Signer, body: &[u8], content_type: &str) -> Response {
+        self.upload(body)
+            .header("authorization", signer.upload_authorization(body))
+            .header("content-type", content_type)
+            .send()
+            .unwrap()
     }
 
     pub fn read(&self, path: &str) -> RequestBuilder {

@@ -32,6 +32,22 @@ impl Payment {
         &self.chain
     }
 
+    /// A statement made before and kept: read back from a holding record.
+    #[must_use]
+    pub fn new(payer: String, amount: u128, chain: String) -> Self {
+        Self {
+            payer,
+            amount,
+            chain,
+        }
+    }
+
+    /// A statement for tests: what the connector would state for a small payment.
+    #[cfg(test)]
+    pub(crate) fn example() -> Self {
+        Self::new("payer".into(), 1, "evm:31337".into())
+    }
+
     /// # Errors
     /// [`ApiError::PaymentStatement`] when a header is missing, empty or (for the amount) not an
     /// unsigned integer.

@@ -54,4 +54,6 @@ must pass the `canister` job of `.github/workflows/ci.yml` before its PR is open
 `cargo build --locked --target wasm32-unknown-unknown --release -p blob-canister`,
 `cargo clippy --workspace --all-targets --locked -- -D warnings`, then
 `POCKET_IC_BIN=$(../scripts/fetch-pocket-ic.sh) cargo test --workspace --locked` (the script is
-pinned and hash-checked). If the job and this list differ, the job wins.
+pinned and hash-checked), then from the repo root, with the wasm built and `POCKET_IC_BIN` still set,
+`BLOSSOM_TEST_BACKING=canister cargo test --locked --test blackbox --test canister_backing`: the
+black-box suite on the canister backing. If the job and this list differ, the job wins.

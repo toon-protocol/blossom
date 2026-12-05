@@ -101,10 +101,10 @@ pub async fn put_report(
 ) -> Result<StatusCode, ApiError> {
     let body = read_body(body, MAX_REPORT_BYTES).await?;
     let report = Report::parse(&body)?;
-    tokio::task::spawn_blocking(move || state.holdings.keep_report(&report, now()))
+    let at = now();
+    tokio::task::spawn_blocking(move || state.keeping.keep_report(&report, at))
         .await
-        .map_err(ApiError::internal)?
-        .map_err(ApiError::internal)?;
+        .map_err(ApiError::internal)??;
     Ok(StatusCode::OK)
 }
 

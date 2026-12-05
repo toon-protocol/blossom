@@ -2,7 +2,7 @@
 #
 # Apply what was merged. Run by systemd on a timer (toon-auto-apply-blossom.timer), from the
 # checkout at /root/blossom on the devnet host. The same loop as the other nodes there
-# (echo-merchant's deploy/auto-apply.sh, connector ADR 0068): pull-based, so nothing outside the
+# (echo-merchant's deploy/auto-apply.sh): pull-based, so nothing outside the
 # box can make it deploy.
 #
 # It refuses rather than guesses:
@@ -13,10 +13,9 @@
 #   * a failed apply is retried on every run until it succeeds (deploy/.applied names the last
 #     commit that did).
 #
-# On the devnet host this bundle runs behind the shared edge, with its own connector and Caddy
-# off: deploy/.env sets COMPOSE_FILE=docker-compose.yml:docker-compose.shared-edge.yml. The blob
-# app mounts no config file, so `up -d` sees every change (image or .env) by itself and there is
-# no connector here to restart.
+# The blob app runs behind another app's bundle. Every compose call names
+# `-f docker-compose.yml`, which overrides any COMPOSE_FILE left in deploy/.env. The blob app
+# mounts no config file, so `up -d` sees every change (image or .env) by itself.
 set -euo pipefail
 
 REPO_DIR=$(cd "$(dirname "$0")/.." && pwd)
@@ -54,16 +53,10 @@ else
 fi
 
 cd "$DEPLOY_DIR"
-[ -f .env ] || { echo "FAILED: $DEPLOY_DIR/.env is missing (DOMAIN, STORAGE_CAP_BYTES, COMPOSE_FILE)." >&2; exit 1; }
+[ -f .env ] || { echo "FAILED: $DEPLOY_DIR/.env is missing (DOMAIN, STORAGE_CAP_BYTES)." >&2; exit 1; }
 
-# docker compose reads COMPOSE_FILE out of .env itself, so no `-f` is passed when it is set: an
-# explicit `-f` would override it and run the base file alone, connector and Caddy included.
 set -a; . ./.env; set +a
-if [ -n "${COMPOSE_FILE:-}" ]; then
-  COMPOSE=()
-else
-  COMPOSE=(-f docker-compose.yml)
-fi
+COMPOSE=(-f docker-compose.yml)
 
 if ! docker compose "${COMPOSE[@]}" pull; then
   echo "FAILED: 'docker compose pull' could not get the images for ${REMOTE:0:7} (its message is above)." >&2

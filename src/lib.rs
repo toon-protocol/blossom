@@ -6,12 +6,17 @@
 
 pub mod acceptance;
 pub mod auth;
-pub mod blob_files;
+pub mod backing;
+mod blob_files;
 pub mod config;
+pub mod copy;
 pub mod descriptor;
 pub mod error;
+pub mod funding;
 pub mod hash;
-pub mod holdings;
+mod headers;
+mod holdings;
+pub mod keeping;
 pub mod media;
 pub mod mirror;
 pub mod payment;
@@ -20,5 +25,4 @@ pub mod report;
 pub mod state;
 pub mod sunset;
 pub mod sweep;
-pub mod takedown;
 pub mod upload;

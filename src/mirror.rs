@@ -17,7 +17,6 @@ use axum::response::Response;
 use reqwest::Url;
 use serde::Deserialize;
 
-use crate::acceptance;
 use crate::auth::Authorization;
 use crate::error::{ApiError, read_body};
 use crate::hash::BlobHash;
@@ -62,16 +61,14 @@ pub(crate) async fn mirror(
             "the fetched bytes do not hash to the authorization's x tag".into(),
         ));
     }
-    crate::upload::accept_and_hold(
-        &state,
-        bytes,
+    let blob = crate::keeping::PaidBlob {
         hash,
+        bytes,
         content_type,
-        authorization,
+        owner: authorization.owner().to_owned(),
         payment,
-        at,
-    )
-    .await
+    };
+    crate::upload::accept_and_hold(&state, blob, at).await
 }
 
 /// Fetches `url`, following redirects by hand so each hop meets the guard. Returns the bytes and
@@ -116,7 +113,7 @@ async fn fetch(state: &AppState, mut url: Url) -> Result<(Bytes, String), ApiErr
             return Err(ApiError::TooLarge(limit));
         }
         let content_type =
-            acceptance::declared_type(response.headers(), header::CONTENT_TYPE.as_str());
+            crate::headers::declared_type(response.headers(), header::CONTENT_TYPE.as_str());
         // Streamed, so a source that lies about (or omits) its length is cut off at the limit.
         let mut body = Vec::new();
         while let Some(chunk) = response

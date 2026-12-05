@@ -6,9 +6,13 @@
 //! crate would fetch an unpinned server itself, so the harness refuses) and the canister's wasm,
 //! from `BLOB_CANISTER_WASM` or else where `canister/` builds it.
 
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use candid::{Principal, encode_one};
+use candid::{CandidType, Deserialize, Principal, decode_one, encode_args, encode_one};
 use ic_agent::Identity;
 use ic_agent::identity::BasicIdentity;
 use ic_ed25519::{PrivateKey, PrivateKeyFormat};
@@ -29,8 +33,11 @@ pub struct Canister {
     pic: PocketIc,
     pub id: Principal,
     controller: Principal,
-    /// The network address the app is given.
+    permitted: Principal,
+    /// The network address the app is given: a relay in front of the network that counts what
+    /// the app sends.
     pub url: String,
+    sent: Arc<AtomicU64>,
     /// The PEM of the permitted identity, in a directory of its own.
     pub identity_file: PathBuf,
     _keys: tempfile::TempDir,
@@ -59,12 +66,14 @@ impl Canister {
         let id = pic.create_canister_on_subnet(Some(controller), None, subnet);
         pic.add_cycles(id, 100_000_000_000_000);
         pic.install_canister(id, wasm(), encode_one(permitted).unwrap(), Some(controller));
-        let url = pic.make_live(None).to_string();
+        let (url, sent) = meter(&pic.make_live(None));
         Self {
             pic,
             id,
             controller,
+            permitted,
             url,
+            sent,
             identity_file,
             _keys: keys,
         }
@@ -96,6 +105,100 @@ impl Canister {
             .start_canister(self.id, Some(self.controller))
             .unwrap();
     }
+
+    /// How many bytes the app has sent to the network so far, requests and their bodies included.
+    pub fn bytes_sent(&self) -> u64 {
+        self.sent.load(Ordering::SeqCst)
+    }
+
+    /// Whether the canister holds bytes under the blob hash `hash` (hex), asked as the app would.
+    pub fn holds(&self, hash: &str) -> bool {
+        let arg = encode_one(hex::decode(hash).unwrap()).unwrap();
+        let reply = self
+            .pic
+            .query_call(self.id, self.permitted, "fetch", arg)
+            .unwrap();
+        decode_one::<Option<Vec<u8>>>(&reply).unwrap().is_some()
+    }
+
+    /// The holding keys of every record the canister keeps on the blob hash `hash` (hex).
+    pub fn holding_keys(&self, hash: &str) -> Vec<String> {
+        let hash = hex::decode(hash).unwrap();
+        let mut keys = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let arg = encode_args((after, 1000_u64)).unwrap();
+            let reply = self
+                .pic
+                .query_call(self.id, self.permitted, "list_records", arg)
+                .unwrap();
+            let page: Page = decode_one(&reply).unwrap();
+            keys.extend(
+                page.records
+                    .into_iter()
+                    .filter(|r| r.hash == hash)
+                    .map(|r| r.holding_key),
+            );
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return keys,
+            }
+        }
+    }
+}
+
+/// A listed record, without its record bytes: Candid lets a reader leave fields out.
+#[derive(CandidType, Deserialize)]
+struct Listed {
+    hash: Vec<u8>,
+    holding_key: String,
+}
+
+#[derive(CandidType, Deserialize)]
+struct Page {
+    records: Vec<Listed>,
+    next: Option<Vec<u8>>,
+}
+
+/// A loopback relay in front of the network at `upstream`: its address, and the count of bytes
+/// sent through it towards the network.
+fn meter(upstream: &reqwest::Url) -> (String, Arc<AtomicU64>) {
+    let target = format!(
+        "{}:{}",
+        upstream.host_str().unwrap(),
+        upstream.port_or_known_default().unwrap()
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let sent = Arc::new(AtomicU64::new(0));
+    let counted = sent.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (Ok(client), Ok(server)) = (client, TcpStream::connect(&target)) else {
+                continue;
+            };
+            let (client_back, server_back) =
+                (client.try_clone().unwrap(), server.try_clone().unwrap());
+            let counted = counted.clone();
+            std::thread::spawn(move || pump(client, server, Some(&counted)));
+            std::thread::spawn(move || pump(server_back, client_back, None));
+        }
+    });
+    (url, sent)
+}
+
+/// Copies `from` to `to` until either side closes, adding what it copies to `counted`.
+fn pump(mut from: TcpStream, mut to: TcpStream, counted: Option<&AtomicU64>) {
+    let mut buffer = vec![0; 64 * 1024];
+    while let Ok(n @ 1..) = from.read(&mut buffer) {
+        if let Some(counted) = counted {
+            counted.fetch_add(n as u64, Ordering::SeqCst);
+        }
+        if to.write_all(&buffer[..n]).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(Shutdown::Write);
 }
 
 /// A fresh Ed25519 identity written as a PEM file in `dir`, and its principal.

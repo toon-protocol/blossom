@@ -148,6 +148,22 @@ impl Canister {
         assert!(decode_one::<bool>(&reply).unwrap(), "no blob to remove");
     }
 
+    /// Changes one byte of the blob whose bytes contain `marker`, in the canister's stable memory:
+    /// bytes kept under a name they no longer hash to, which the canister itself would refuse.
+    pub fn corrupt(&self, marker: &[u8]) {
+        let mut memory = self.pic.get_stable_memory(self.id);
+        let at = memory
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .expect("no blob holds the marker");
+        memory[at] ^= 0xff;
+        self.pic.set_stable_memory(
+            self.id,
+            memory,
+            pocket_ic::common::rest::BlobCompression::NoCompression,
+        );
+    }
+
     /// Whether the canister holds bytes under the blob hash `hash` (hex), asked as the app would.
     pub fn holds(&self, hash: &str) -> bool {
         let arg = encode_one(hex::decode(hash).unwrap()).unwrap();

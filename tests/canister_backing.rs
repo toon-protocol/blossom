@@ -121,6 +121,23 @@ fn with_the_canister_stopped_a_live_blob_is_503_with_retry_after_and_an_unknown_
 }
 
 #[test]
+fn bytes_the_canister_gives_that_do_not_hash_to_the_name_are_502_and_logged() {
+    let Some(app) = canister_app(&[]) else { return };
+    let body = random_blob(1000);
+    let hash = sha256_hex(&body);
+    assert_eq!(status(&upload(&app, &Signer::random(), &body)), 201);
+    app.canister().unwrap().corrupt(&body[100..164]);
+
+    let from = app.log().len();
+    let read = app.read(&hash).send().unwrap();
+    assert_eq!(status(&read), 502);
+    names_no_canister(&app, read);
+    app.wait_for_log(from, |line| {
+        line.contains(&hash) && line.contains("hash to")
+    });
+}
+
+#[test]
 fn with_the_canister_stopped_an_upload_is_refused_and_nothing_is_recorded() {
     let Some(app) = canister_app(&[]) else { return };
     app.canister().unwrap().stop();

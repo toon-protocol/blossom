@@ -301,6 +301,17 @@ impl CanisterClient {
     }
 }
 
+impl From<CanisterStatus> for BackingStatus {
+    fn from(status: CanisterStatus) -> Self {
+        Self {
+            bytes_held: status.bytes_held,
+            blob_count: status.blob_count,
+            // A balance past u128 is far above any warning level.
+            cycles: Some(u128::try_from(status.cycles.0).unwrap_or(u128::MAX)),
+        }
+    }
+}
+
 /// The [`Backing`] that keeps blobs in the blob canister. Its calls block on the runtime, so they
 /// must run off the runtime's worker threads, as every Keeping call does.
 pub struct CanisterBacking {
@@ -309,16 +320,19 @@ pub struct CanisterBacking {
 }
 
 impl CanisterBacking {
-    /// Connects to the canister in `settings` and checks it answers this identity. Call it off the
-    /// runtime's worker threads.
+    /// Connects to the canister in `settings` and checks it answers this identity, returning the
+    /// status it answered with. Call it off the runtime's worker threads.
     ///
     /// # Errors
     /// Names the setting that is wrong, or says the canister cannot be reached or refuses this
     /// identity.
-    pub fn connect(settings: &CanisterSettings, runtime: Handle) -> Result<Self, String> {
+    pub fn connect(
+        settings: &CanisterSettings,
+        runtime: Handle,
+    ) -> Result<(Self, BackingStatus), String> {
         let client = runtime.block_on(CanisterClient::connect(settings))?;
-        runtime.block_on(client.check())?;
-        Ok(Self { client, runtime })
+        let status = runtime.block_on(client.check())?;
+        Ok((Self { client, runtime }, status.into()))
     }
 
     #[must_use]
@@ -391,13 +405,11 @@ impl Backing for CanisterBacking {
     }
 
     fn status(&self) -> Result<BackingStatus, BackingError> {
-        let status = self.runtime.block_on(self.client.status())?;
-        Ok(BackingStatus {
-            bytes_held: status.bytes_held,
-            blob_count: status.blob_count,
-            // A balance past u128 is far above any warning level.
-            cycles: Some(u128::try_from(status.cycles.0).unwrap_or(u128::MAX)),
-        })
+        Ok(self.runtime.block_on(self.client.status())?.into())
+    }
+
+    fn is_funded(&self) -> bool {
+        true
     }
 }
 

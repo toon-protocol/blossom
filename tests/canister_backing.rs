@@ -579,15 +579,23 @@ fn a_takedown_removes_the_bytes_and_every_holding_from_the_canister_and_the_blob
 }
 
 /// The cycles balance a status line reports, if `line` is one, with the bytes held and blob count.
+/// The line ends with the days of runway, which [`runway`] reads.
 fn status_line(line: &str) -> Option<(u128, u64, u64)> {
     let rest = line.strip_prefix("canister status: cycles balance ")?;
     let (cycles, rest) = rest.split_once(", bytes held ")?;
-    let (bytes, count) = rest.split_once(", blob count ")?;
+    let (bytes, rest) = rest.split_once(", blob count ")?;
+    let (count, _) = rest.split_once(", runway ")?;
     Some((
         cycles.parse().ok()?,
         bytes.parse().ok()?,
         count.parse().ok()?,
     ))
+}
+
+/// The days of runway a status line states, or `None` for an unbounded one.
+fn runway(line: &str) -> Option<u128> {
+    let days = line.split_once(", runway about ")?.1;
+    days.strip_suffix(" days")?.parse().ok()
 }
 
 #[test]
@@ -600,13 +608,30 @@ fn the_log_shows_the_cycles_balance_bytes_held_and_blob_count_at_startup_and_on_
     let (cycles, bytes, count) = status_line(&app.log()[first]).unwrap();
     assert!(cycles > 0);
     assert_eq!((bytes, count), (0, 0));
+    assert!(app.log()[first].ends_with(", runway unbounded (nothing held)"));
 
     let body = random_blob(1000);
     assert_eq!(status(&upload(&app, &Signer::random(), &body)), 201);
-    // The next sweep reports the blob just kept.
-    app.wait_for_log(first + 1, |line| {
+    // The next sweep reports the blob just kept, and how long the balance holds it.
+    let kept = app.wait_for_log(first + 1, |line| {
         status_line(line).is_some_and(|(_, bytes, count)| bytes == 1000 && count == 1)
     });
+    assert!(runway(&app.log()[kept]).is_some_and(|days| days > 0));
+}
+
+#[test]
+fn startup_asks_the_canister_for_its_status_once_and_logs_that_answer() {
+    // Never swept, so every status call is startup's.
+    let Some(app) = canister_app(&[]) else { return };
+    app.wait_for_log(0, |line| status_line(line).is_some());
+    let asked = app
+        .canister()
+        .unwrap()
+        .calls()
+        .into_iter()
+        .filter(|(_, method)| method == "status")
+        .count();
+    assert_eq!(asked, 1);
 }
 
 fn is_cycles_warning(line: &str) -> bool {
@@ -646,6 +671,37 @@ fn a_warning_is_logged_when_the_cycles_balance_is_below_the_warning_level_and_no
             .iter()
             .any(|line| is_cycles_warning(line)),
         "a warning was logged above the warning level"
+    );
+}
+
+#[test]
+fn a_warning_is_logged_when_the_balance_covers_fewer_days_than_the_warning_days() {
+    if !canister_only() {
+        return;
+    }
+    // 100 T cycles hold 1000 bytes for billions of days: more days than that are asked for.
+    let app = App::start_short_with(
+        3600,
+        1,
+        &[
+            OPEN_CAP[0],
+            OPEN_CAP[1],
+            "--cycles-warning-days",
+            "100000000000",
+        ],
+    );
+    let from = app.wait_for_log(0, |line| status_line(line).is_some());
+    // Nothing held: no runway to run short of.
+    assert!(!app.log().iter().any(|line| is_cycles_warning(line)));
+    assert_eq!(
+        status(&upload(&app, &Signer::random(), &random_blob(1000))),
+        201
+    );
+    let warned = app.wait_for_log(from, is_cycles_warning);
+    assert!(
+        app.log()[warned].contains("100000000000-day"),
+        "{}",
+        app.log()[warned]
     );
 }
 

@@ -115,15 +115,16 @@ also gives the cost (about $13.40 per GiB per year and $0.28 per 100 MiB uploade
 | `TOON_BLOB_CANISTER_ID` (`--canister-id`) | none, needed with `canister` | The blob canister's id. |
 | `TOON_BLOB_IC_URL` (`--ic-url`) | none, needed with `canister` | The network address: `https://icp-api.io` for mainnet. Only a loopback address is trusted to state its own root key. |
 | `TOON_BLOB_IC_IDENTITY_FILE` (`--ic-identity-file`) | none, needed with `canister` | Path of the PEM key file (secp256k1 or Ed25519) of the identity the canister permits. Always a mounted file, never a value in the environment. |
-| `TOON_BLOB_CANISTER_WRITE_DEADLINE_MS` (`--canister-write-deadline-ms`) | `3000` | How long a paid write waits for the canister. Past it: `504` with `R00`, nothing recorded. |
-| `TOON_BLOB_CYCLES_WARNING_LEVEL` (`--cycles-warning-level`) | `5000000000000` (5T cycles) | Below this balance, a warning is logged at startup and after every sweep. A starting point only: the runbook says how to set it. |
+| `TOON_BLOB_CANISTER_WRITE_DEADLINE_MS` (`--canister-write-deadline-ms`) | `3000` | How long a paid write may take, waiting for other writes included. Past it: `504` with `R00`, nothing recorded. |
+| `TOON_BLOB_CYCLES_WARNING_DAYS` (`--cycles-warning-days`) | `120` | A warning is logged at startup and after every sweep when the cycles balance covers fewer than this many days of holding the bytes held now: a 90-day freezing threshold plus 30 days to top up. The days are an estimate at a fixed storage rate. |
+| `TOON_BLOB_CYCLES_WARNING_LEVEL` (`--cycles-warning-level`) | none | Optional: a fixed balance, in cycles, below which a warning is logged too. |
 
 With the canister backing, `TOON_BLOB_MAX_BLOB_BYTES` and `TOON_MIRROR_MAX_BYTES` may be at most
 2,027,520 bytes (one canister call), and `TOON_BLOB_STORAGE_CAP_BYTES` should sit below the
 canister's 500 GiB. Startup is refused when a setting is missing or too big, the key file can't be
 read, or the canister can't be reached or doesn't permit the identity. Each sweep
 (`TOON_BLOB_SWEEP_INTERVAL_SECS`) also checks the database against the canister and logs its
-cycles balance.
+cycles balance and about how many days it lasts.
 
 `blossom copy-to-canister`, with the canister settings, copies every live blob and its holdings from
 a disk deployment into the canister. It is safe to run again and deletes nothing.

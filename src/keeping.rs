@@ -103,12 +103,10 @@ impl<B: Backing> Keeping<B> {
         self.touched.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What the backing holds now, and on the canister backing its cycles balance.
-    ///
-    /// # Errors
-    /// Fails if the backing cannot be read.
-    pub fn status(&self) -> Result<crate::backing::BackingStatus, BackingError> {
-        self.backing.status()
+    /// What the backing holds now and the cycles balance paying for it, on a backing paid for by
+    /// one; `None` on any other, which is not asked.
+    pub fn funding_status(&self) -> Option<Result<crate::backing::BackingStatus, BackingError>> {
+        self.backing.is_funded().then(|| self.backing.status())
     }
 
     /// The write lock, for a write. The blobs the write touches are told to a reconciliation

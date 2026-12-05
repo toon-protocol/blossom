@@ -27,7 +27,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .keeping
             .reconcile(blossom::state::now())
             .map_err(|e| format!("the holdings could not be checked against the backing: {e}"))?;
-        blossom::funding::log_status(&state);
         Ok::<_, String>(state)
     })
     .await??;
@@ -57,7 +56,7 @@ async fn copy_to_canister(config: Config) -> Result<(), Box<dyn std::error::Erro
         )?;
         // Not a paid write: a write that still times out is reported and retried by the next run.
         settings.write_deadline = settings.write_deadline.max(SLOW_DEADLINE);
-        let canister = CanisterBacking::connect(&settings, tokio::runtime::Handle::current())?;
+        let (canister, _) = CanisterBacking::connect(&settings, tokio::runtime::Handle::current())?;
         eprintln!(
             "copying {} into canister {} as {}",
             config.storage_dir.display(),

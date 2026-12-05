@@ -116,6 +116,12 @@ pub trait Backing: Send + Sync {
     /// Fails if the backing cannot be read.
     fn status(&self) -> Result<BackingStatus, BackingError>;
 
+    /// Whether a cycles balance pays for what the backing holds, so its status is worth reading
+    /// and logging on every sweep. A disk backing's is not, and reading it walks every file.
+    fn is_funded(&self) -> bool {
+        false
+    }
+
     /// How long a paid write may take in all, from the moment Keeping takes it, waiting for the
     /// write lock included; `None` when nothing bounds it.
     fn write_deadline(&self) -> Option<Duration> {
@@ -161,6 +167,10 @@ impl<B: Backing + ?Sized> Backing for Box<B> {
 
     fn status(&self) -> Result<BackingStatus, BackingError> {
         (**self).status()
+    }
+
+    fn is_funded(&self) -> bool {
+        (**self).is_funded()
     }
 
     fn write_deadline(&self) -> Option<Duration> {

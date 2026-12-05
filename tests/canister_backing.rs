@@ -4,9 +4,12 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
-use common::{App, OPEN_CAP, Signer, canister_mode, random_blob, sha256_hex, status};
+use common::{App, Canister, OPEN_CAP, Signer, canister_mode, random_blob, sha256_hex, status};
 use reqwest::blocking::Response;
 
 /// An app on the canister backing with an open storage cap and `extra` settings, or `None` when
@@ -160,6 +163,189 @@ fn no_answer_to_an_upload_or_a_read_names_the_canister() {
             .send()
             .unwrap(),
     );
+}
+
+/// Runs the copy command over the disk deployment in `storage`, into `canister`, with `extra`
+/// settings.
+fn copy(storage: &Path, canister: &Canister, extra: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_blossom"))
+        .args(["--public-url", "http://blobs.test", "--storage-dir"])
+        .arg(storage)
+        .args(canister.settings())
+        .args(extra)
+        .arg("copy-to-canister")
+        .output()
+        .unwrap()
+}
+
+/// The copy command's closing line: what it copied, skipped and failed.
+fn summary(output: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.lines().last().unwrap_or_default().to_owned()
+}
+
+/// Every file under `dir` by path, read whole, but for the database's shared-memory index
+/// (`-shm`): any reader of a database, the app's own included, updates it, and it holds no data.
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(snapshot(&path));
+        } else if !path.to_string_lossy().ends_with("-shm") {
+            found.insert(path.clone(), std::fs::read(&path).unwrap());
+        }
+    }
+    found
+}
+
+fn listed(app: &App, owner: &Signer) -> Vec<String> {
+    let response = app
+        .read(&format!("list/{}", owner.pubkey()))
+        .send()
+        .unwrap();
+    assert_eq!(status(&response), 200);
+    let mut hashes: Vec<String> = response
+        .json::<Vec<serde_json::Value>>()
+        .unwrap()
+        .iter()
+        .map(|b| b["sha256"].as_str().unwrap().to_owned())
+        .collect();
+    hashes.sort();
+    hashes
+}
+
+fn sorted<const N: usize>(pairs: [(&str, &str); N]) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = pairs
+        .iter()
+        .map(|(h, k)| ((*h).to_owned(), (*k).to_owned()))
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+fn canister_holdings(canister: &Canister) -> Vec<(String, String)> {
+    let mut holdings = canister.holdings();
+    holdings.sort();
+    holdings
+}
+
+#[test]
+fn the_copy_command_moves_a_disk_deployment_into_the_canister_and_a_second_run_copies_nothing() {
+    if !canister_mode() {
+        return;
+    }
+    let disk = App::start_on_disk(&OPEN_CAP);
+    let (first, second) = (Signer::random(), Signer::random());
+    let (alone, shared) = (random_blob(5000), random_blob(6000));
+    assert_eq!(status(&upload(&disk, &first, &alone)), 201);
+    assert_eq!(status(&upload(&disk, &first, &shared)), 201);
+    assert_eq!(status(&upload(&disk, &second, &shared)), 200);
+    let (alone_hash, shared_hash) = (sha256_hex(&alone), sha256_hex(&shared));
+    let before = snapshot(disk.storage());
+    let canister = Canister::start();
+
+    let output = copy(disk.storage(), &canister, &[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(summary(&output), "copied 2 blob(s), skipped 0, failed 0");
+    let after = snapshot(disk.storage());
+    let changed: Vec<&PathBuf> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .collect();
+    assert!(changed.is_empty(), "the copy changed {changed:?}");
+    assert_eq!(
+        canister_holdings(&canister),
+        sorted([
+            (&alone_hash, &first.pubkey()),
+            (&shared_hash, &first.pubkey()),
+            (&shared_hash, &second.pubkey()),
+        ])
+    );
+
+    let again = copy(disk.storage(), &canister, &[]);
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(summary(&again), "copied 0 blob(s), skipped 2, failed 0");
+
+    let app = disk.restart_on(canister, &OPEN_CAP);
+    for body in [&alone, &shared] {
+        let read = app.read(&sha256_hex(body)).send().unwrap();
+        assert_eq!(status(&read), 200);
+        assert_eq!(read.bytes().unwrap().as_ref(), body.as_slice());
+    }
+    let mut both = vec![alone_hash.clone(), shared_hash.clone()];
+    both.sort();
+    assert_eq!(listed(&app, &first), both);
+    assert_eq!(listed(&app, &second), vec![shared_hash]);
+}
+
+#[test]
+fn a_blob_whose_bytes_on_disk_do_not_match_its_hash_fails_the_copy_and_is_not_copied() {
+    if !canister_mode() {
+        return;
+    }
+    let disk = App::start_on_disk(&OPEN_CAP);
+    let signer = Signer::random();
+    let (good, bad) = (random_blob(1000), random_blob(1000));
+    assert_eq!(status(&upload(&disk, &signer, &good)), 201);
+    assert_eq!(status(&upload(&disk, &signer, &bad)), 201);
+    let bad_hash = sha256_hex(&bad);
+    let file = disk
+        .storage()
+        .join("blobs")
+        .join(&bad_hash[..2])
+        .join(&bad_hash);
+    std::fs::write(&file, b"not the blob").unwrap();
+    let canister = Canister::start();
+
+    let output = copy(disk.storage(), &canister, &[]);
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(summary(&output), "copied 1 blob(s), skipped 0, failed 1");
+    assert!(String::from_utf8_lossy(&output.stderr).contains(&bad_hash));
+    assert_eq!(canister.fetch(&sha256_hex(&good)), Some(good));
+    assert_eq!(canister.fetch(&bad_hash), None);
+}
+
+#[test]
+fn expired_holdings_and_taken_down_blobs_are_not_copied() {
+    if !canister_mode() {
+        return;
+    }
+    let (early, late) = (Signer::random(), Signer::random());
+    let (expired, shared, taken_down, kept) = (
+        random_blob(100),
+        random_blob(200),
+        random_blob(300),
+        random_blob(400),
+    );
+    let disk = App::start_on_disk_short(2, &OPEN_CAP);
+    assert_eq!(status(&upload(&disk, &early, &expired)), 201);
+    assert_eq!(status(&upload(&disk, &early, &shared)), 201);
+    let disk = disk.restart_with(&OPEN_CAP);
+    assert_eq!(status(&upload(&disk, &late, &shared)), 200);
+    assert_eq!(status(&upload(&disk, &late, &taken_down)), 201);
+    assert_eq!(status(&upload(&disk, &late, &kept)), 201);
+    // The early holdings expire; the sweep has not run, so the database still has them.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let canister = Canister::start();
+
+    let output = copy(
+        disk.storage(),
+        &canister,
+        &["--blocked-blobs", &sha256_hex(&taken_down)],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(summary(&output), "copied 2 blob(s), skipped 0, failed 0");
+    assert_eq!(
+        canister_holdings(&canister),
+        sorted([
+            (&sha256_hex(&shared), &late.pubkey()),
+            (&sha256_hex(&kept), &late.pubkey()),
+        ])
+    );
+    assert_eq!(canister.fetch(&sha256_hex(&expired)), None);
+    assert_eq!(canister.fetch(&sha256_hex(&taken_down)), None);
 }
 
 /// Prints how long paid writes and reads take end to end on the canister backing, for choosing

@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use candid::{Principal, encode_one};
+use candid::{CandidType, Deserialize, Principal, decode_one, encode_args, encode_one};
 use ic_agent::Identity;
 use ic_agent::identity::BasicIdentity;
 use ic_ed25519::{PrivateKey, PrivateKeyFormat};
@@ -29,6 +29,7 @@ pub struct Canister {
     pic: PocketIc,
     pub id: Principal,
     controller: Principal,
+    permitted: Principal,
     /// The network address the app is given.
     pub url: String,
     /// The PEM of the permitted identity, in a directory of its own.
@@ -70,6 +71,7 @@ impl Canister {
             pic,
             id,
             controller,
+            permitted,
             url,
             identity_file,
             _keys: keys,
@@ -101,6 +103,60 @@ impl Canister {
         self.pic
             .start_canister(self.id, Some(self.controller))
             .unwrap();
+    }
+
+    /// The bytes the canister keeps under the hex `hash`, asked as the permitted identity.
+    pub fn fetch(&self, hash: &str) -> Option<Vec<u8>> {
+        let reply = self
+            .pic
+            .query_call(
+                self.id,
+                self.permitted,
+                "fetch",
+                encode_one(serde_bytes::ByteBuf::from(hex::decode(hash).unwrap())).unwrap(),
+            )
+            .unwrap();
+        decode_one::<Option<serde_bytes::ByteBuf>>(&reply)
+            .unwrap()
+            .map(serde_bytes::ByteBuf::into_vec)
+    }
+
+    /// Every holding the canister keeps, as (hex hash, holding key) pairs, in its order.
+    pub fn holdings(&self) -> Vec<(String, String)> {
+        // The record's own bytes are left out: Candid drops fields a reader does not ask for.
+        #[derive(CandidType, Deserialize)]
+        struct Record {
+            hash: serde_bytes::ByteBuf,
+            holding_key: String,
+        }
+        #[derive(CandidType, Deserialize)]
+        struct Page {
+            records: Vec<Record>,
+            next: Option<serde_bytes::ByteBuf>,
+        }
+        let mut found = Vec::new();
+        let mut after: Option<serde_bytes::ByteBuf> = None;
+        loop {
+            let reply = self
+                .pic
+                .query_call(
+                    self.id,
+                    self.permitted,
+                    "list_records",
+                    encode_args((after, 1000u64)).unwrap(),
+                )
+                .unwrap();
+            let page: Page = decode_one(&reply).unwrap();
+            found.extend(
+                page.records
+                    .into_iter()
+                    .map(|r| (hex::encode(r.hash), r.holding_key)),
+            );
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return found,
+            }
+        }
     }
 }
 

@@ -128,6 +128,20 @@ pub struct Config {
           default_value_t = DEFAULT_CANISTER_WRITE_DEADLINE_MS,
           value_parser = clap::value_parser!(u64).range(1..))]
     pub canister_write_deadline_ms: u64,
+
+    /// A one-off operator task to run instead of serving.
+    #[command(subcommand)]
+    pub command: Option<Task>,
+}
+
+/// An operator task the binary runs and then exits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::Subcommand)]
+pub enum Task {
+    /// Copies every live blob and its holdings from the disk deployment in the storage directory
+    /// into the canister the canister settings name. It deletes nothing from disk and changes
+    /// nothing in the database; what the canister already has is skipped, so an interrupted run
+    /// is resumed by running it again. Exits non-zero if any blob failed.
+    CopyToCanister,
 }
 
 impl Config {

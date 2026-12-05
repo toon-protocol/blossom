@@ -63,6 +63,30 @@ impl App {
         Self::spawn(3600, 3600, settings)
     }
 
+    /// The app on the disk backing even in canister mode, with exactly `settings` as its limits:
+    /// a deployment to copy into a canister.
+    pub fn start_on_disk(settings: &[&str]) -> Self {
+        Self::spawn_in(tempfile::tempdir().unwrap(), None, 3600, 3600, settings)
+    }
+
+    /// [`App::start_on_disk`] with a retention period of `retention_secs`.
+    pub fn start_on_disk_short(retention_secs: u32, settings: &[&str]) -> Self {
+        Self::spawn_in(
+            tempfile::tempdir().unwrap(),
+            None,
+            retention_secs,
+            3600,
+            settings,
+        )
+    }
+
+    /// Stops this app and starts another on the same storage, keeping its blobs in `canister`.
+    pub fn restart_on(mut self, canister: Canister, settings: &[&str]) -> Self {
+        let storage = self.storage.take().unwrap();
+        drop(self);
+        Self::spawn_in(storage, Some(canister), 3600, 3600, settings)
+    }
+
     /// A `HEAD /upload` on the public port, with the headers a client would send.
     pub fn preflight(
         &self,

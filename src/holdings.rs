@@ -55,6 +55,18 @@ impl Holdings {
         Self::init(Connection::open(path)?)
     }
 
+    /// Opens the database at `path` only to read it: nothing is created, migrated or written.
+    ///
+    /// # Errors
+    /// Fails if there is no database at `path` or it cannot be read.
+    pub fn open_read_only(path: &Path) -> rusqlite::Result<Self> {
+        let db = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Ok(Self { db: Mutex::new(db) })
+    }
+
     fn init(db: Connection) -> rusqlite::Result<Self> {
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -342,6 +354,46 @@ impl Holdings {
             params![now],
             |row| row.get(0),
         )
+    }
+
+    /// Every holding live at `now`, as the record a backing keeps for it, grouped by blob.
+    ///
+    /// # Errors
+    /// Fails on a database error.
+    pub fn live_records(&self, now: u64) -> rusqlite::Result<Vec<(BlobHash, HoldingRecord)>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT b.sha256, h.owner, h.expires_at, b.size, b.content_type, b.uploaded,
+                    h.payer, h.amount, h.chain
+             FROM blobs b JOIN holdings h ON h.sha256 = b.sha256
+             WHERE h.expires_at > ?1
+             ORDER BY b.sha256, h.owner",
+        )?;
+        let rows = stmt.query_map(params![now], |row| {
+            let amount: String = row.get(7)?;
+            let amount = amount.parse::<u128>().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, e.into())
+            })?;
+            Ok((
+                row.get::<_, String>(0)?,
+                HoldingRecord {
+                    owner: row.get(1)?,
+                    expires_at: row.get(2)?,
+                    size: row.get(3)?,
+                    content_type: row.get(4)?,
+                    uploaded: row.get(5)?,
+                    payment: Payment::new(row.get(6)?, amount, row.get(8)?),
+                },
+            ))
+        })?;
+        let mut records = Vec::new();
+        for row in rows {
+            let (hash, record) = row?;
+            if let Some(hash) = BlobHash::parse(&hash) {
+                records.push((hash, record));
+            }
+        }
+        Ok(records)
     }
 
     /// The blob, if any holding on it is still live at `now`.

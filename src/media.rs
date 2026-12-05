@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Request, State};
-use axum::http::header;
 use axum::response::Response;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
@@ -17,11 +16,11 @@ use image::codecs::webp::WebPEncoder;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
 use crate::acceptance::Candidate;
-use crate::auth::Authorization;
-use crate::error::{ApiError, read_body};
+use crate::error::ApiError;
 use crate::hash::BlobHash;
 use crate::payment::Payment;
 use crate::state::{SharedState, now};
+use crate::upload::{AuthorizedBody, authorized_body};
 
 /// JPEG output quality.
 const JPEG_QUALITY: u8 = 85;
@@ -101,7 +100,6 @@ pub fn optimize(bytes: &[u8], format: Format) -> Result<Optimized, ApiError> {
 /// # Errors
 /// As the upload route, plus [`ApiError::NotAnImage`] for a body that is not an image and
 /// [`ApiError::TooSlow`] when optimizing outlasts the deadline.
-#[allow(clippy::too_many_lines)]
 pub async fn media(
     State(state): State<SharedState>,
     request: Request,
@@ -110,32 +108,11 @@ pub async fn media(
     let at = now();
 
     let payment = Payment::from_headers(&parts.headers)?;
-    let authorization = Authorization::verify_for(
-        parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()),
-        at,
-        &state.config.domain(),
-        "media",
-    )?;
-    let claimed = crate::headers::claimed_hash(&parts.headers)?;
-    if let Some(claimed) = &claimed
-        && !authorization.covers(claimed)
-    {
-        return Err(ApiError::BadRequest(
-            "X-SHA-256 does not match the authorization's x tag".into(),
-        ));
-    }
-
-    let read_limit = usize::try_from(state.config.max_blob_bytes).unwrap_or(usize::MAX);
-    let input = read_body(body, read_limit).await?;
-    let input_hash = BlobHash::of(&input);
-    if !authorization.covers(&input_hash) || claimed.is_some_and(|c| c != input_hash) {
-        return Err(ApiError::BadRequest(
-            "the body's sha256 does not match the authorization's x tag or X-SHA-256".into(),
-        ));
-    }
+    let AuthorizedBody {
+        authorization,
+        bytes: input,
+        hash: input_hash,
+    } = authorized_body(&parts.headers, body, at, &state.config, "media").await?;
     let format = Format::sniff(&input)?;
 
     // Refuse what the acceptance check would refuse before spending any work on the image.

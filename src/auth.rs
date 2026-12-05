@@ -1,9 +1,11 @@
 //! BUD-11 authorization: a kind 24242 Nostr event in `Authorization: Nostr <base64>`.
 
+use axum::http::{HeaderMap, header};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use nostr::event::{Event, Tag};
 
+use crate::config::Config;
 use crate::error::ApiError;
 use crate::hash::BlobHash;
 
@@ -48,6 +50,24 @@ impl Authorization {
     #[must_use]
     pub fn covers(&self, hash: &BlobHash) -> bool {
         self.hashes.contains(hash)
+    }
+
+    /// Verifies a request's `Authorization` header for the action `verb` at time `now`, on the
+    /// server `config` describes. This is the only place a route reads that header, so every
+    /// route checks the same things.
+    ///
+    /// # Errors
+    /// As [`Authorization::verify_for`].
+    pub fn from_headers(
+        headers: &HeaderMap,
+        now: u64,
+        config: &Config,
+        verb: &str,
+    ) -> Result<Self, ApiError> {
+        let value = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        Self::verify_for(value, now, &config.domain(), verb)
     }
 
     /// Verifies the `Authorization` header value for an upload at time `now` (unix seconds).
@@ -127,16 +147,18 @@ impl Authorization {
     }
 }
 
+/// Signed authorization headers for unit tests in this crate.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod testing {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
     use k256::schnorr::signature::hazmat::PrehashSigner;
     use k256::schnorr::{Signature, SigningKey};
     use sha2::{Digest, Sha256};
 
-    const NOW: u64 = 1_000_000;
-
-    fn header(kind: u16, tags: &[[&str; 2]], created_at: u64, tamper: bool) -> String {
+    /// An `Authorization` header value: an event of `kind` with `tags`, signed by a fixed key.
+    /// `tamper` changes the content after signing.
+    pub(crate) fn header(kind: u16, tags: &[[&str; 2]], created_at: u64, tamper: bool) -> String {
         let key = SigningKey::from_bytes(&[7u8; 32]).unwrap();
         let pubkey = hex::encode(key.verifying_key().to_bytes());
         let tags: Vec<Vec<String>> = tags
@@ -155,11 +177,90 @@ mod tests {
         });
         format!("Nostr {}", STANDARD.encode(event.to_string()))
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::header;
+    use super::*;
+
+    const NOW: u64 = 1_000_000;
 
     const X: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 
     fn good_tags() -> [[&'static str; 2]; 3] {
         [["t", "upload"], ["x", X], ["expiration", "2000000"]]
+    }
+
+    fn config(public_url: &str) -> Config {
+        use clap::Parser;
+        Config::parse_from(["blossom", "--public-url", public_url])
+    }
+
+    fn headers(value: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = value {
+            headers.insert(header::AUTHORIZATION, value.parse().unwrap());
+        }
+        headers
+    }
+
+    fn unauthorized(result: Result<Authorization, ApiError>) -> String {
+        match result {
+            Err(ApiError::Unauthorized(why)) => why,
+            other => panic!("expected 401, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_extractor_reads_the_authorization_header() {
+        let h = header(AUTH_KIND, &good_tags(), NOW - 1, false);
+        let auth = Authorization::from_headers(
+            &headers(Some(&h)),
+            NOW,
+            &config("https://blobs.test"),
+            "upload",
+        )
+        .unwrap();
+        assert!(auth.covers(&BlobHash::parse(X).unwrap()));
+    }
+
+    #[test]
+    fn the_extractor_refuses_a_missing_header() {
+        let why = unauthorized(Authorization::from_headers(
+            &headers(None),
+            NOW,
+            &config("https://blobs.test"),
+            "upload",
+        ));
+        assert_eq!(why, "authorization required");
+    }
+
+    #[test]
+    fn the_extractor_checks_server_tags_against_the_configured_domain() {
+        let mut tags = good_tags().to_vec();
+        tags.push(["server", "blobs.test"]);
+        let h = header(AUTH_KIND, &tags, NOW - 1, false);
+        let on = |url| Authorization::from_headers(&headers(Some(&h)), NOW, &config(url), "upload");
+        assert!(on("https://Blobs.Test:8443/path").is_ok());
+        let why = unauthorized(on("https://other.test"));
+        assert_eq!(why, "invalid authorization: not scoped to this server");
+    }
+
+    #[test]
+    fn the_extractor_checks_the_action() {
+        let h = header(AUTH_KIND, &good_tags(), NOW - 1, false);
+        let for_verb = |verb| {
+            Authorization::from_headers(
+                &headers(Some(&h)),
+                NOW,
+                &config("https://blobs.test"),
+                verb,
+            )
+        };
+        assert!(for_verb("upload").is_ok());
+        let why = unauthorized(for_verb("delete"));
+        assert_eq!(why, "invalid authorization: not authorized for delete");
     }
 
     #[test]

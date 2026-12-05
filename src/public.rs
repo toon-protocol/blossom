@@ -94,14 +94,7 @@ async fn delete_blob(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let at = now();
-    let authorization = Authorization::verify_for(
-        headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()),
-        at,
-        &state.config.domain(),
-        "delete",
-    )?;
+    let authorization = Authorization::from_headers(&headers, at, &state.config, "delete")?;
     let hash = parse_name(&name).ok_or(ApiError::NotFound)?;
     if !authorization.covers(&hash) {
         return Err(ApiError::Unauthorized(

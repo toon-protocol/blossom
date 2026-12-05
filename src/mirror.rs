@@ -41,14 +41,7 @@ pub(crate) async fn mirror(
     let at = now();
 
     let payment = Payment::from_headers(&parts.headers)?;
-    let authorization = Authorization::verify(
-        parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()),
-        at,
-        &state.config.domain(),
-    )?;
+    let authorization = Authorization::from_headers(&parts.headers, at, &state.config, "upload")?;
     let body = read_body(body, REQUEST_LIMIT).await?;
     let MirrorRequest { url } = serde_json::from_slice(&body)
         .map_err(|_| ApiError::BadRequest("the body must be JSON with a `url`".into()))?;

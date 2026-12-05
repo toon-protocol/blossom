@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use candid::{CandidType, Deserialize, Principal, decode_one, encode_args, encode_one};
 use ic_agent::Identity;
@@ -24,6 +24,36 @@ pub fn canister_mode() -> bool {
         Ok("canister") => true,
         Ok("disk" | "") | Err(_) => false,
         Ok(other) => panic!("BLOSSOM_TEST_BACKING={other:?}: use disk or canister"),
+    }
+}
+
+/// How many canisters, each on its own live `PocketIC`, the suite runs at once. Each server takes
+/// several cores; with one per test thread a loaded runner answers calls so slowly that reads miss
+/// their deadline, and tests that wait out a retention period miss their window.
+const LIVE_CANISTERS: usize = 4;
+
+/// The canisters running now, out of [`LIVE_CANISTERS`].
+static RUNNING: Mutex<usize> = Mutex::new(0);
+static FREED: Condvar = Condvar::new();
+
+/// One of the [`LIVE_CANISTERS`] places, held while a canister runs.
+struct Place;
+
+impl Place {
+    fn take() -> Self {
+        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        while *running >= LIVE_CANISTERS {
+            running = FREED.wait(running).unwrap_or_else(PoisonError::into_inner);
+        }
+        *running += 1;
+        Self
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        FREED.notify_one();
     }
 }
 
@@ -51,6 +81,8 @@ pub struct Canister {
     /// The PEM of the permitted identity, in a directory of its own.
     pub identity_file: PathBuf,
     _keys: tempfile::TempDir,
+    // Dropped last, once the server above has stopped.
+    _place: Place,
 }
 
 impl Canister {
@@ -64,6 +96,7 @@ impl Canister {
             std::env::var_os("BLOSSOM_TEST_IMAGE").is_none(),
             "canister mode runs against the binary, not an image"
         );
+        let place = Place::take();
         let keys = tempfile::tempdir().unwrap();
         let (identity_file, permitted) = fresh_identity(keys.path());
 
@@ -87,6 +120,7 @@ impl Canister {
             calls,
             identity_file,
             _keys: keys,
+            _place: place,
         }
     }
 

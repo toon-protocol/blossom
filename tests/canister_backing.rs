@@ -1026,21 +1026,26 @@ fn sorted_keys(canister: &Canister, hash: &str) -> Vec<String> {
     keys
 }
 
-/// Two owners' holdings on one blob, the second taken `gap` later than the first, with a
-/// retention period of twice `gap`: the first expires while the second keeps the blob, for as
-/// long as `gap` again. Returns the app, the blob's hash, and the first and second owner.
-fn two_holdings_a_gap_apart(gap: u32, sweep_secs: u32) -> (App, String, Signer, Signer) {
-    let app = App::start_short(2 * gap, sweep_secs);
+/// Two owners' holdings on one blob, the second taken `gap` after the first was asked for, with
+/// a retention period of twice `gap`: the first expires while the second keeps the blob, for
+/// about as long as `gap` again. Returns the app, the blob's hash, the first and second owner,
+/// and when the first holding has surely expired.
+fn two_holdings_a_gap_apart(gap: u32, sweep_secs: u32) -> (App, String, Signer, Signer, Instant) {
+    let gap = Duration::from_secs(gap.into());
+    let app = App::start_short(2 * u32::try_from(gap.as_secs()).unwrap(), sweep_secs);
     let (first, second) = (Signer::random(), Signer::random());
     let body = random_blob(1000);
     let hash = sha256_hex(&body);
+    // Holdings run from when the app reads the request, between these two instants.
+    let asked = Instant::now();
     assert_eq!(status(&upload(&app, &first, &body)), 201);
-    std::thread::sleep(Duration::from_secs(gap.into()));
+    let first_expired = Instant::now() + 2 * gap + Duration::from_millis(1100);
+    std::thread::sleep((asked + gap).saturating_duration_since(Instant::now()));
     assert_eq!(status(&upload(&app, &second, &body)), 200);
     let mut owners = vec![first.pubkey(), second.pubkey()];
     owners.sort();
     assert_eq!(sorted_keys(app.canister().unwrap(), &hash), owners);
-    (app, hash, first, second)
+    (app, hash, first, second, first_expired)
 }
 
 #[test]
@@ -1049,8 +1054,8 @@ fn an_expired_holding_left_in_the_canister_is_not_rebuilt_and_its_record_is_ende
         return;
     }
     // Never swept: the record is still in the canister when the fresh server starts.
-    let (app, hash, first, second) = two_holdings_a_gap_apart(10, 3600);
-    std::thread::sleep(Duration::from_millis(10_300));
+    let (app, hash, first, second, first_expired) = two_holdings_a_gap_apart(10, 3600);
+    std::thread::sleep(first_expired.saturating_duration_since(Instant::now()));
 
     let app = app.restart_fresh(&OPEN_CAP);
     assert!(listed_by(&app, &first).is_empty());
@@ -1067,7 +1072,7 @@ fn the_sweep_ends_an_expired_holdings_record_in_the_canister_while_another_keeps
     if !canister_only() {
         return;
     }
-    let (app, hash, _first, second) = two_holdings_a_gap_apart(10, 1);
+    let (app, hash, _first, second, _) = two_holdings_a_gap_apart(10, 1);
     let canister = app.canister().unwrap();
     eventually(
         "the expired holding's record is still in the canister",

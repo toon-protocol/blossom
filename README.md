@@ -95,13 +95,48 @@ operator reads them with a `sqlite3` outside it, against the volume's copy of th
 A content-addressed directory on a named volume, with metadata in SQLite. No S3 server until there
 is a second box; then Garage or SeaweedFS, not MinIO.
 
+### Canister backing
+
+Instead of the disk, the blob app can keep blob bytes, and a copy of each holding, in a blob
+canister on the Internet Computer ([ADR 0004](docs/adr/0004-the-blob-app-can-keep-its-bytes-in-a-canister.md)).
+The holdings database stays on the volume as a working copy, and a fresh server pointed at the same
+canister rebuilds it. Nothing changes for clients. Disk is the default.
+
+An unfunded canister is frozen and then deleted with every blob in it, so someone has to keep it
+topped up. The server is still in the path: reads go through the blob app. Writes take around two
+seconds, against milliseconds on disk. Creating, funding and upgrading the canister are operator
+steps, done by hand: [`docs/canister-backing-runbook.md`](docs/canister-backing-runbook.md), which
+also gives the cost (about $13.40 per GiB per year and $0.28 per 100 MiB uploaded, as of
+2026-12-04 on a 13-node subnet).
+
+| Setting (flag) | Default | What it does |
+| --- | --- | --- |
+| `TOON_BLOB_BACKING` (`--backing`) | `disk` | `disk` or `canister`. |
+| `TOON_BLOB_CANISTER_ID` (`--canister-id`) | none, needed with `canister` | The blob canister's id. |
+| `TOON_BLOB_IC_URL` (`--ic-url`) | none, needed with `canister` | The network address: `https://icp-api.io` for mainnet. Only a loopback address is trusted to state its own root key. |
+| `TOON_BLOB_IC_IDENTITY_FILE` (`--ic-identity-file`) | none, needed with `canister` | Path of the PEM key file (secp256k1 or Ed25519) of the identity the canister permits. Always a mounted file, never a value in the environment. |
+| `TOON_BLOB_CANISTER_WRITE_DEADLINE_MS` (`--canister-write-deadline-ms`) | `3000` | How long a paid write waits for the canister. Past it: `504` with `R00`, nothing recorded. |
+| `TOON_BLOB_CYCLES_WARNING_LEVEL` (`--cycles-warning-level`) | `5000000000000` (5T cycles) | Below this balance, a warning is logged at startup and after every sweep. A starting point only: the runbook says how to set it. |
+
+With the canister backing, `TOON_BLOB_MAX_BLOB_BYTES` and `TOON_MIRROR_MAX_BYTES` may be at most
+2,027,520 bytes (one canister call), and `TOON_BLOB_STORAGE_CAP_BYTES` should sit below the
+canister's 500 GiB. Startup is refused when a setting is missing or too big, the key file can't be
+read, or the canister can't be reached or doesn't permit the identity. Each sweep
+(`TOON_BLOB_SWEEP_INTERVAL_SECS`) also checks the database against the canister and logs its
+cycles balance.
+
+`blossom copy-to-canister`, with the canister settings, copies every live blob and its holdings from
+a disk deployment into the canister. It is safe to run again and deletes nothing.
+
 ## Deployment
 
 The blob app ships no bundle of its own (ADR 0005). `deploy/docker-compose.yml` has one service,
 `blossom`, which joins the external `edge-blossom` network with the alias `blossom` and publishes no
 ports. The host bundle's connector creates that network and delivers to `blossom:3001`; its
 `connector.toml` and Caddyfile carry the blob app's routes and public host. Blobs are kept on the
-named volume `blob_data`. `tests/deploy_guard.rs` checks this file.
+named volume `blob_data`. `tests/deploy_guard.rs` checks this file. The canister backing's settings
+are in it too, commented out, with the identity key file mounted read-only; the runbook says how
+to turn them on.
 
 On the devnet host the blob app runs from a checkout at `/root/blossom`, behind the relay's
 connector (the devnet's one connector, which carries the three routes) and the edge at

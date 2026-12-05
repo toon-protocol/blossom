@@ -14,10 +14,11 @@
 
 pub mod canister;
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::ops::{Deref, DerefMut};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,7 +31,54 @@ use k256::schnorr::signature::hazmat::PrehashSigner;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use sha2::{Digest, Sha256};
 
-pub use canister::{Canister, canister_mode};
+// Not every test file uses every helper.
+#[allow(unused_imports)]
+pub use canister::{Canister, canister_mode, canister_only};
+
+/// How long [`poll`] waits before it fails.
+const POLL_LIMIT: Duration = Duration::from_secs(30);
+
+/// Asks `check` every 50 ms until it gives a value, failing with `failure()` after 30 s.
+pub fn poll<T>(failure: impl Fn() -> String, mut check: impl FnMut() -> Option<T>) -> T {
+    let started = Instant::now();
+    loop {
+        if let Some(found) = check() {
+            return found;
+        }
+        assert!(started.elapsed() < POLL_LIMIT, "{}", failure());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits until `check` holds, failing with `what` after 30 s.
+pub fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    poll(|| what.to_owned(), || check().then_some(()));
+}
+
+/// Every file under `dir` by path, read whole, but for the database's shared-memory index
+/// (`-shm`): any reader of a database, the app's own included, updates it, and it holds no data.
+pub fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(snapshot(&path));
+        } else if !path.to_string_lossy().ends_with("-shm") {
+            found.insert(path.clone(), std::fs::read(&path).unwrap_or_default());
+        }
+    }
+    found
+}
+
+/// The descriptors `GET /list/<rest>` answers, where `rest` is a pubkey and any query.
+pub fn listed(app: &App, rest: &str) -> Vec<serde_json::Value> {
+    let response = app.read(&format!("list/{rest}")).send().unwrap();
+    assert_eq!(status(&response), 200);
+    response.json().unwrap()
+}
+
+/// The write deadline an app on the canister backing gets unless a test sets its own.
+pub const TEST_WRITE_DEADLINE_MS: &str = "30000";
 
 /// A storage cap large enough that no test reaches it.
 pub const OPEN_CAP: [&str; 2] = ["--storage-cap-bytes", "1000000000"];
@@ -81,19 +129,16 @@ impl App {
     /// The index of the first line logged at or after line `from` that `matches`, waiting up to
     /// 30 s for it.
     pub fn wait_for_log(&self, from: usize, matches: impl Fn(&str) -> bool) -> usize {
-        let started = Instant::now();
-        loop {
-            let found = self.log().iter().skip(from).position(|line| matches(line));
-            if let Some(found) = found {
-                return from + found;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(30),
-                "no matching line logged; the log was:\n{}",
-                self.log().join("\n")
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let found = poll(
+            || {
+                format!(
+                    "no matching line logged; the log was:\n{}",
+                    self.log().join("\n")
+                )
+            },
+            || self.log().iter().skip(from).position(|line| matches(line)),
+        );
+        from + found
     }
 
     /// The app on the disk backing even in canister mode, with exactly `settings` as its limits:
@@ -220,6 +265,11 @@ impl App {
         let mut launch = Self::launch(storage.path(), settings);
         if let Some(canister) = &canister {
             launch.args(canister.settings());
+            // A paid write's deadline is set for mainnet, not for a loaded test runner: only the
+            // tests about the deadline set a short one.
+            if !settings.contains(&"--canister-write-deadline-ms") {
+                launch.args(["--canister-write-deadline-ms", TEST_WRITE_DEADLINE_MS]);
+            }
         }
         let mut child = launch
             .args(["--retention-secs", &retention_secs.to_string()])
@@ -265,6 +315,15 @@ impl App {
             .header("x-toon-amount", "1010")
             .header("x-toon-chain", "evm:31337")
             .body(body.to_vec())
+    }
+
+    /// A paid upload of `body` as `signer`, stating `content_type`.
+    pub fn upload_as(&self, signer: &Signer, body: &[u8], content_type: &str) -> Response {
+        self.upload(body)
+            .header("authorization", signer.upload_authorization(body))
+            .header("content-type", content_type)
+            .send()
+            .unwrap()
     }
 
     pub fn read(&self, path: &str) -> RequestBuilder {

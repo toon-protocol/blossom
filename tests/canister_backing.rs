@@ -4,7 +4,6 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -12,7 +11,8 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::{
-    App, Canister, OPEN_CAP, Signer, canister_mode, now, random_blob, sha256_hex, status,
+    App, Canister, OPEN_CAP, Signer, canister_only, eventually, listed, now, random_blob,
+    sha256_hex, snapshot, status,
 };
 use reqwest::blocking::Response;
 
@@ -27,34 +27,8 @@ fn canister_app(extra: &[&str]) -> Option<App> {
     Some(App::start_with(&settings))
 }
 
-/// Whether the suite runs on the canister backing; says so when it does not.
-fn canister_only() -> bool {
-    if !canister_mode() {
-        eprintln!("canister backing only: set BLOSSOM_TEST_BACKING=canister");
-    }
-    canister_mode()
-}
-
 fn upload(app: &App, signer: &Signer, body: &[u8]) -> Response {
-    app.upload(body)
-        .header("authorization", signer.upload_authorization(body))
-        .header("content-type", "application/octet-stream")
-        .send()
-        .unwrap()
-}
-
-/// Every file under `dir`, read whole.
-fn files_under(dir: &std::path::Path) -> Vec<Vec<u8>> {
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            found.extend(files_under(&path));
-        } else {
-            found.push(std::fs::read(&path).unwrap_or_default());
-        }
-    }
-    found
+    app.upload_as(signer, body, "application/octet-stream")
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -97,8 +71,8 @@ fn an_uploaded_blob_is_read_back_and_its_bytes_are_not_on_the_servers_disk() {
     assert_eq!(read.bytes().unwrap().as_ref(), body.as_slice());
     let marker = &body[..64];
     assert!(
-        files_under(app.storage())
-            .iter()
+        snapshot(app.storage())
+            .values()
             .all(|file| !contains(file, marker)),
         "the blob's bytes are on the server's disk"
     );
@@ -144,6 +118,23 @@ fn with_the_canister_stopped_a_live_blob_is_503_with_retry_after_and_an_unknown_
 
     app.canister().unwrap().resume();
     assert_eq!(status(&app.read(&sha256_hex(&body)).send().unwrap()), 200);
+}
+
+#[test]
+fn bytes_the_canister_gives_that_do_not_hash_to_the_name_are_502_and_logged() {
+    let Some(app) = canister_app(&[]) else { return };
+    let body = random_blob(1000);
+    let hash = sha256_hex(&body);
+    assert_eq!(status(&upload(&app, &Signer::random(), &body)), 201);
+    app.canister().unwrap().corrupt(&body[100..164]);
+
+    let from = app.log().len();
+    let read = app.read(&hash).send().unwrap();
+    assert_eq!(status(&read), 502);
+    names_no_canister(&app, read);
+    app.wait_for_log(from, |line| {
+        line.contains(&hash) && line.contains("hash to")
+    });
 }
 
 #[test]
@@ -300,9 +291,8 @@ fn an_identity_the_canister_does_not_permit_stops_startup() {
     );
 }
 
-/// The largest blob one canister call carries: 2 MiB a call, less 64 KiB for the holding record
-/// and 4 KiB for the rest of the message.
-const ONE_CALL_CEILING: u64 = 2 * 1024 * 1024 - 64 * 1024 - 4 * 1024;
+/// The largest blob one canister call carries.
+const ONE_CALL_CEILING: u64 = blossom::config::CANISTER_CALL_MAX_BLOB_BYTES;
 
 #[test]
 fn a_size_limit_over_one_canister_call_stops_startup_naming_the_limit_and_the_ceiling() {
@@ -358,31 +348,9 @@ fn summary(output: &Output) -> String {
     stdout.lines().last().unwrap_or_default().to_owned()
 }
 
-/// Every file under `dir` by path, read whole, but for the database's shared-memory index
-/// (`-shm`): any reader of a database, the app's own included, updates it, and it holds no data.
-fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut found = BTreeMap::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            found.extend(snapshot(&path));
-        } else if !path.to_string_lossy().ends_with("-shm") {
-            found.insert(path.clone(), std::fs::read(&path).unwrap());
-        }
-    }
-    found
-}
-
 /// The hashes `owner` holds, sorted.
 fn listed_hashes(app: &App, owner: &Signer) -> Vec<String> {
-    let response = app
-        .read(&format!("list/{}", owner.pubkey()))
-        .send()
-        .unwrap();
-    assert_eq!(status(&response), 200);
-    let mut hashes: Vec<String> = response
-        .json::<Vec<serde_json::Value>>()
-        .unwrap()
+    let mut hashes: Vec<String> = listed(app, &owner.pubkey())
         .iter()
         .map(|b| b["sha256"].as_str().unwrap().to_owned())
         .collect();
@@ -407,7 +375,7 @@ fn canister_holdings(canister: &Canister) -> Vec<(String, String)> {
 
 #[test]
 fn the_copy_command_moves_a_disk_deployment_into_the_canister_and_a_second_run_copies_nothing() {
-    if !canister_mode() {
+    if !canister_only() {
         return;
     }
     let disk = App::start_on_disk(&OPEN_CAP);
@@ -457,7 +425,7 @@ fn the_copy_command_moves_a_disk_deployment_into_the_canister_and_a_second_run_c
 
 #[test]
 fn a_blob_whose_bytes_on_disk_do_not_match_its_hash_fails_the_copy_and_is_not_copied() {
-    if !canister_mode() {
+    if !canister_only() {
         return;
     }
     let disk = App::start_on_disk(&OPEN_CAP);
@@ -484,7 +452,7 @@ fn a_blob_whose_bytes_on_disk_do_not_match_its_hash_fails_the_copy_and_is_not_co
 
 #[test]
 fn expired_holdings_and_taken_down_blobs_are_not_copied() {
-    if !canister_mode() {
+    if !canister_only() {
         return;
     }
     let (early, late) = (Signer::random(), Signer::random());
@@ -596,14 +564,10 @@ fn after_the_last_holding_expires_the_sweep_removes_the_bytes_from_the_canister(
     assert_eq!(status(&upload(&app, &Signer::random(), &body)), 201);
     assert!(canister.holds(&hash));
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while canister.holds(&hash) || !canister.holding_keys(&hash).is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the canister still keeps the blob 30 s after its holding expired"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
+    eventually(
+        "the canister still keeps the blob 30 s after its holding expired",
+        || !canister.holds(&hash) && canister.holding_keys(&hash).is_empty(),
+    );
     assert_eq!(status(&app.read(&hash).send().unwrap()), 404);
 }
 
@@ -632,10 +596,12 @@ fn a_takedown_removes_the_bytes_and_every_holding_from_the_canister_and_the_blob
 }
 
 /// The cycles balance a status line reports, if `line` is one, with the bytes held and blob count.
+/// The line ends with the days of runway, which [`runway`] reads.
 fn status_line(line: &str) -> Option<(u128, u64, u64)> {
     let rest = line.strip_prefix("canister status: cycles balance ")?;
     let (cycles, rest) = rest.split_once(", bytes held ")?;
-    let (bytes, count) = rest.split_once(", blob count ")?;
+    let (bytes, rest) = rest.split_once(", blob count ")?;
+    let (count, _) = rest.split_once(", runway ")?;
     Some((
         cycles.parse().ok()?,
         bytes.parse().ok()?,
@@ -643,9 +609,15 @@ fn status_line(line: &str) -> Option<(u128, u64, u64)> {
     ))
 }
 
+/// The days of runway a status line states, or `None` for an unbounded one.
+fn runway(line: &str) -> Option<u128> {
+    let days = line.split_once(", runway about ")?.1;
+    days.strip_suffix(" days")?.parse().ok()
+}
+
 #[test]
 fn the_log_shows_the_cycles_balance_bytes_held_and_blob_count_at_startup_and_on_every_sweep() {
-    if !canister_mode() {
+    if !canister_only() {
         return;
     }
     let app = App::start_short_with(3600, 1, &OPEN_CAP);
@@ -653,13 +625,30 @@ fn the_log_shows_the_cycles_balance_bytes_held_and_blob_count_at_startup_and_on_
     let (cycles, bytes, count) = status_line(&app.log()[first]).unwrap();
     assert!(cycles > 0);
     assert_eq!((bytes, count), (0, 0));
+    assert!(app.log()[first].ends_with(", runway unbounded (nothing held)"));
 
     let body = random_blob(1000);
     assert_eq!(status(&upload(&app, &Signer::random(), &body)), 201);
-    // The next sweep reports the blob just kept.
-    app.wait_for_log(first + 1, |line| {
+    // The next sweep reports the blob just kept, and how long the balance holds it.
+    let kept = app.wait_for_log(first + 1, |line| {
         status_line(line).is_some_and(|(_, bytes, count)| bytes == 1000 && count == 1)
     });
+    assert!(runway(&app.log()[kept]).is_some_and(|days| days > 0));
+}
+
+#[test]
+fn startup_asks_the_canister_for_its_status_once_and_logs_that_answer() {
+    // Never swept, so every status call is startup's.
+    let Some(app) = canister_app(&[]) else { return };
+    app.wait_for_log(0, |line| status_line(line).is_some());
+    let asked = app
+        .canister()
+        .unwrap()
+        .calls()
+        .into_iter()
+        .filter(|(_, method)| method == "status")
+        .count();
+    assert_eq!(asked, 1);
 }
 
 fn is_cycles_warning(line: &str) -> bool {
@@ -668,7 +657,7 @@ fn is_cycles_warning(line: &str) -> bool {
 
 #[test]
 fn a_warning_is_logged_when_the_cycles_balance_is_below_the_warning_level_and_not_above_it() {
-    if !canister_mode() {
+    if !canister_only() {
         return;
     }
     // The harness funds each canister with 100 T cycles.
@@ -703,8 +692,39 @@ fn a_warning_is_logged_when_the_cycles_balance_is_below_the_warning_level_and_no
 }
 
 #[test]
+fn a_warning_is_logged_when_the_balance_covers_fewer_days_than_the_warning_days() {
+    if !canister_only() {
+        return;
+    }
+    // 100 T cycles hold 1000 bytes for billions of days: more days than that are asked for.
+    let app = App::start_short_with(
+        3600,
+        1,
+        &[
+            OPEN_CAP[0],
+            OPEN_CAP[1],
+            "--cycles-warning-days",
+            "100000000000",
+        ],
+    );
+    let from = app.wait_for_log(0, |line| status_line(line).is_some());
+    // Nothing held: no runway to run short of.
+    assert!(!app.log().iter().any(|line| is_cycles_warning(line)));
+    assert_eq!(
+        status(&upload(&app, &Signer::random(), &random_blob(1000))),
+        201
+    );
+    let warned = app.wait_for_log(from, is_cycles_warning);
+    assert!(
+        app.log()[warned].contains("100000000000-day"),
+        "{}",
+        app.log()[warned]
+    );
+}
+
+#[test]
 fn a_failed_status_call_is_logged_and_stops_neither_the_app_nor_the_sweep() {
-    if !canister_mode() {
+    if !canister_only() {
         return;
     }
     let app = App::start_short_with(3600, 1, &OPEN_CAP);
@@ -730,7 +750,7 @@ fn a_failed_status_call_is_logged_and_stops_neither_the_app_nor_the_sweep() {
 
 #[test]
 fn an_upload_that_would_pass_the_storage_cap_is_refused_and_not_kept_in_the_canister() {
-    if !canister_mode() {
+    if !canister_only() {
         return;
     }
     let app = App::start_short_with(3600, 1, &["--storage-cap-bytes", "1500"]);
@@ -863,22 +883,12 @@ fn measure_paid_write_latency() {
 }
 
 fn upload_typed(app: &App, signer: &Signer, body: &[u8], content_type: &str) -> u16 {
-    let response = app
-        .upload(body)
-        .header("authorization", signer.upload_authorization(body))
-        .header("content-type", content_type)
-        .send()
-        .unwrap();
-    status(&response)
+    status(&app.upload_as(signer, body, content_type))
 }
 
-fn listed(app: &App, signer: &Signer) -> Vec<serde_json::Value> {
-    let response = app
-        .read(&format!("list/{}", signer.pubkey()))
-        .send()
-        .unwrap();
-    assert_eq!(status(&response), 200);
-    response.json().unwrap()
+/// What `signer` holds, as `GET /list` answers it.
+fn listed_by(app: &App, signer: &Signer) -> Vec<serde_json::Value> {
+    listed(app, &signer.pubkey())
 }
 
 /// What a reader sees of a blob: status, the headers that carry its facts, and its bytes.
@@ -900,15 +910,6 @@ fn seen(app: &App, hash: &str) -> (u16, Option<String>, Option<String>, Vec<u8>)
     )
 }
 
-/// Polls `check` every 250 ms until it holds, failing after 30 s with `what`.
-fn eventually(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !check() {
-        assert!(std::time::Instant::now() < deadline, "{what}");
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
-}
-
 #[test]
 fn a_fresh_storage_directory_on_a_canister_that_holds_blobs_serves_them_and_lists_them_for_their_owners()
  {
@@ -921,11 +922,11 @@ fn a_fresh_storage_directory_on_a_canister_that_holds_blobs_serves_them_and_list
     assert_eq!(upload_typed(&app, &second, &shared, "application/pdf"), 200);
     let hashes = [&text, &image, &shared].map(|b| sha256_hex(b));
     let before = hashes.clone().map(|h| seen(&app, &h));
-    let lists = (listed(&app, &first), listed(&app, &second));
+    let lists = (listed_by(&app, &first), listed_by(&app, &second));
 
     let app = app.restart_fresh(&OPEN_CAP);
     assert_eq!(hashes.map(|h| seen(&app, &h)), before);
-    assert_eq!((listed(&app, &first), listed(&app, &second)), lists);
+    assert_eq!((listed_by(&app, &first), listed_by(&app, &second)), lists);
     assert_eq!(lists.0.len(), 2);
     assert_eq!(lists.1.len(), 2);
 }
@@ -946,12 +947,12 @@ fn a_holding_the_canister_does_not_have_is_dropped_at_startup() {
     canister.remove(&alone_hash);
     let app = app.restart_with(&OPEN_CAP);
 
-    let first_holds: Vec<String> = listed(&app, &first)
+    let first_holds: Vec<String> = listed_by(&app, &first)
         .iter()
         .map(|d| d["sha256"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(first_holds, [kept_hash.as_str()]);
-    assert_eq!(listed(&app, &second).len(), 1);
+    assert_eq!(listed_by(&app, &second).len(), 1);
     assert_eq!(status(&app.read(&shared_hash).send().unwrap()), 200);
     assert_eq!(status(&app.read(&alone_hash).send().unwrap()), 404);
     assert_eq!(status(&app.read(&kept_hash).send().unwrap()), 200);
@@ -967,12 +968,12 @@ fn a_holding_the_canister_has_is_added_at_startup_with_the_same_owner_expiry_typ
     let body = random_blob(5000);
     let hash = sha256_hex(&body);
     assert_eq!(upload_typed(&beside, &owner, &body, "text/csv"), 201);
-    let (kept, list) = (seen(&beside, &hash), listed(&beside, &owner));
+    let (kept, list) = (seen(&beside, &hash), listed_by(&beside, &owner));
     assert_eq!(status(&app.read(&hash).send().unwrap()), 404);
 
     let app = app.restart_with(&OPEN_CAP);
     assert_eq!(seen(&app, &hash), kept);
-    assert_eq!(listed(&app, &owner), list);
+    assert_eq!(listed_by(&app, &owner), list);
     assert_eq!(list[0]["size"], 5000);
     assert_eq!(list[0]["type"], "text/csv");
     // The owner's holding is theirs on the rebuilt server too.
@@ -995,7 +996,7 @@ fn a_blob_kept_in_the_canister_behind_a_running_servers_back_appears_after_the_n
         "the blob kept behind the server's back never appeared",
         || status(&app.read(&hash).send().unwrap()) == 200,
     );
-    assert_eq!(listed(&app, &owner).len(), 1);
+    assert_eq!(listed_by(&app, &owner).len(), 1);
     assert_eq!(seen(&app, &hash), seen(&beside, &hash));
 }
 
@@ -1018,29 +1019,64 @@ fn the_startup_rebuild_lists_the_canisters_records_through_consensus_not_a_query
     );
 }
 
-#[test]
-fn an_expired_holding_left_in_the_canister_is_not_rebuilt() {
-    if !canister_only() {
-        return;
-    }
-    // A six-second retention period: the first owner's holding expires while the second's,
-    // three seconds younger, is still live and keeps the blob and the first owner's record.
-    let app = App::start_short(6, 3600);
+/// The holding keys the canister keeps on the blob `hash`, sorted.
+fn sorted_keys(canister: &Canister, hash: &str) -> Vec<String> {
+    let mut keys = canister.holding_keys(hash);
+    keys.sort();
+    keys
+}
+
+/// Two owners' holdings on one blob, the second taken `gap` after the first was asked for, with
+/// a retention period of twice `gap`: the first expires while the second keeps the blob, for
+/// about as long as `gap` again. Returns the app, the blob's hash, the first and second owner,
+/// and when the first holding has surely expired.
+fn two_holdings_a_gap_apart(gap: u32, sweep_secs: u32) -> (App, String, Signer, Signer, Instant) {
+    let gap = Duration::from_secs(gap.into());
+    let app = App::start_short(2 * u32::try_from(gap.as_secs()).unwrap(), sweep_secs);
     let (first, second) = (Signer::random(), Signer::random());
     let body = random_blob(1000);
     let hash = sha256_hex(&body);
+    // Holdings run from when the app reads the request, between these two instants.
+    let asked = Instant::now();
     assert_eq!(status(&upload(&app, &first, &body)), 201);
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    let first_expired = Instant::now() + 2 * gap + Duration::from_millis(1100);
+    std::thread::sleep((asked + gap).saturating_duration_since(Instant::now()));
     assert_eq!(status(&upload(&app, &second, &body)), 200);
-    let mut keys = app.canister().unwrap().holding_keys(&hash);
-    keys.sort();
     let mut owners = vec![first.pubkey(), second.pubkey()];
     owners.sort();
-    assert_eq!(keys, owners);
-    std::thread::sleep(std::time::Duration::from_millis(3300));
+    assert_eq!(sorted_keys(app.canister().unwrap(), &hash), owners);
+    (app, hash, first, second, first_expired)
+}
+
+#[test]
+fn an_expired_holding_left_in_the_canister_is_not_rebuilt_and_its_record_is_ended() {
+    if !canister_only() {
+        return;
+    }
+    // Never swept: the record is still in the canister when the fresh server starts.
+    let (app, hash, first, second, first_expired) = two_holdings_a_gap_apart(10, 3600);
+    std::thread::sleep(first_expired.saturating_duration_since(Instant::now()));
 
     let app = app.restart_fresh(&OPEN_CAP);
-    assert!(listed(&app, &first).is_empty());
-    assert_eq!(listed(&app, &second).len(), 1);
+    assert!(listed_by(&app, &first).is_empty());
+    assert_eq!(listed_by(&app, &second).len(), 1);
+    assert_eq!(status(&app.read(&hash).send().unwrap()), 200);
+    assert_eq!(
+        sorted_keys(app.canister().unwrap(), &hash),
+        [second.pubkey()]
+    );
+}
+
+#[test]
+fn the_sweep_ends_an_expired_holdings_record_in_the_canister_while_another_keeps_the_blob() {
+    if !canister_only() {
+        return;
+    }
+    let (app, hash, _first, second, _) = two_holdings_a_gap_apart(10, 1);
+    let canister = app.canister().unwrap();
+    eventually(
+        "the expired holding's record is still in the canister",
+        || sorted_keys(canister, &hash) == [second.pubkey()],
+    );
     assert_eq!(status(&app.read(&hash).send().unwrap()), 200);
 }

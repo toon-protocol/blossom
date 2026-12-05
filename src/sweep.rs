@@ -1,5 +1,5 @@
 //! The sweep timer: Keeping checks its holdings against the backing's records, ends expired
-//! holdings and deletes the bytes of unheld blobs, then the canister backing's status is logged.
+//! holdings and deletes the bytes of unheld blobs, then the backing's funding is logged.
 
 use std::time::Duration;
 

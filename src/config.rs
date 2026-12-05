@@ -20,9 +20,9 @@ const DEFAULT_MEDIA_DEADLINE_MS: u64 = 5_000;
 /// keeping) still fits inside the shortest packet deadline a client sets (10 s, less 1 s a hop).
 pub const DEFAULT_CANISTER_WRITE_DEADLINE_MS: u64 = 3_000;
 
-/// Below this cycles balance the canister backing logs a warning: 5 T cycles, about $7 at the
-/// rate measured on 2026-12-04. Set it to cover the time it takes you to notice and top up.
-pub const DEFAULT_CYCLES_WARNING_LEVEL: u128 = 5_000_000_000_000;
+/// The canister backing warns when its cycles balance covers fewer days than this of holding what
+/// it holds now: the runbook's 90-day freezing threshold, and 30 days to notice and top up.
+pub const DEFAULT_CYCLES_WARNING_DAYS: u64 = 120;
 
 /// The largest blob one canister call can carry. One blob is one call, and a call's message is at
 /// most 2 MiB: this leaves 64 KiB for the holding record (its own limit) and 4 KiB for the hash,
@@ -139,11 +139,18 @@ pub struct Config {
           value_parser = clap::value_parser!(u64).range(1..))]
     pub canister_write_deadline_ms: u64,
 
-    /// The cycles balance below which the canister backing logs a warning, read at startup and on
-    /// every sweep. The blob app never sends cycles: topping up is the operator's, by hand.
-    #[arg(long, env = "TOON_BLOB_CYCLES_WARNING_LEVEL",
-          default_value_t = DEFAULT_CYCLES_WARNING_LEVEL)]
-    pub cycles_warning_level: u128,
+    /// A fixed cycles balance below which the canister backing logs a warning, read at startup
+    /// and on every sweep. Unset by default: the runway warning (`--cycles-warning-days`) needs no
+    /// level. The blob app never sends cycles: topping up is the operator's, by hand.
+    #[arg(long, env = "TOON_BLOB_CYCLES_WARNING_LEVEL")]
+    pub cycles_warning_level: Option<u128>,
+
+    /// The canister backing warns when its cycles balance covers fewer than this many days of
+    /// holding the bytes it holds now (default 120: a 90-day freezing threshold and 30 days to top
+    /// up). The days are an estimate at a fixed storage rate, which moves with network prices.
+    #[arg(long, env = "TOON_BLOB_CYCLES_WARNING_DAYS",
+          default_value_t = DEFAULT_CYCLES_WARNING_DAYS)]
+    pub cycles_warning_days: u64,
 
     /// A one-off operator task to run instead of serving.
     #[command(subcommand)]

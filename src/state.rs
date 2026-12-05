@@ -31,13 +31,15 @@ impl AppState {
         let backing: Box<dyn Backing> = match config.canister()? {
             None => Box::new(DiskBacking::open(&config.storage_dir)?),
             Some(settings) => {
-                let backing =
+                let (backing, status) =
                     CanisterBacking::connect(&settings, tokio::runtime::Handle::current())?;
                 eprintln!(
                     "keeping blobs in canister {} as {}",
                     settings.canister_id,
                     backing.client().caller()?
                 );
+                // The status the startup check read, logged as every sweep logs its own.
+                crate::funding::log(&Ok(status), crate::funding::Warnings::from_config(&config));
                 Box::new(backing)
             }
         };

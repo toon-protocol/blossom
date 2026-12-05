@@ -14,6 +14,7 @@ pub mod descriptor;
 pub mod error;
 pub mod funding;
 pub mod hash;
+mod headers;
 mod holdings;
 pub mod keeping;
 pub mod media;

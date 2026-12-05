@@ -10,8 +10,8 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::Instant;
 
 use crate::acceptance::{self, Candidate, Policy, Standing};
 use crate::backing::{Backing, BackingError, DiskBacking};
@@ -21,6 +21,24 @@ use crate::holdings::Holdings;
 pub use crate::holdings::{BlobInfo, Reconciled, Recorded};
 use crate::payment::Payment;
 use crate::report::Report;
+
+/// A paid write as Keeping takes it: the bytes and their hash, the type the client stated, the
+/// owner whose holding it is, and the connector's statement of what paid.
+#[derive(Clone, Debug)]
+pub struct PaidBlob {
+    pub hash: BlobHash,
+    pub bytes: axum::body::Bytes,
+    pub content_type: String,
+    pub owner: String,
+    pub payment: Payment,
+}
+
+impl PaidBlob {
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+}
 
 pub struct Keeping<B = DiskBacking> {
     backing: B,
@@ -32,10 +50,12 @@ pub struct Keeping<B = DiskBacking> {
     /// Held while bytes and holdings change together, so a sweep never deletes the bytes of an
     /// upload that is part-way recorded. A paid upload also runs its acceptance check under it, so
     /// two uploads at once cannot both fit under the storage cap and together exceed it.
-    write_lock: Mutex<()>,
-    /// Counts the times the write lock was taken to write, so a reconciliation can tell that the
-    /// records it read may be stale.
-    writes: AtomicU64,
+    write_lock: WriteLock,
+    /// While a reconciliation reads the backing's records, the blobs every write since has
+    /// touched: their records may be stale, so that pass leaves them alone.
+    touched: Mutex<Option<HashSet<BlobHash>>>,
+    /// Held by a reconciliation, so two never share `touched`.
+    reconciling: Mutex<()>,
 }
 
 impl Keeping {
@@ -73,32 +93,36 @@ impl<B: Backing> Keeping<B> {
             taken_down,
             policy,
             retention_secs,
-            write_lock: Mutex::new(()),
-            writes: AtomicU64::new(0),
+            write_lock: WriteLock::default(),
+            touched: Mutex::new(None),
+            reconciling: Mutex::new(()),
         })
     }
 
-    /// What the backing holds now, and on the canister backing its cycles balance.
-    ///
-    /// # Errors
-    /// Fails if the backing cannot be read.
-    pub fn status(&self) -> Result<crate::backing::BackingStatus, BackingError> {
-        self.backing.status()
+    fn touched_while_reading(&self) -> std::sync::MutexGuard<'_, Option<HashSet<BlobHash>>> {
+        self.touched.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The write lock, for a write: counted when released, so a reconciliation that read the
-    /// records while it was held sees the count change.
+    /// What the backing holds now and the cycles balance paying for it, on a backing paid for by
+    /// one; `None` on any other, which is not asked.
+    pub fn funding_status(&self) -> Option<Result<crate::backing::BackingStatus, BackingError>> {
+        self.backing.is_funded().then(|| self.backing.status())
+    }
+
+    /// The write lock, for a write. The blobs the write touches are told to a reconciliation
+    /// reading the records meanwhile, when the lock is released.
     fn writing(&self) -> Writing<'_> {
-        Writing {
-            _lock: self.locked(),
-            writes: &self.writes,
-        }
+        self.writing_until(None)
+            .expect("a write lock with no deadline is always taken")
     }
 
-    fn locked(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    /// [`Keeping::writing`], unless the lock is not free by `until`.
+    fn writing_until(&self, until: Option<Instant>) -> Option<Writing<'_>> {
+        Some(Writing {
+            _lock: self.write_lock.take(until)?,
+            touched: Vec::new(),
+            reconciling: &self.touched,
+        })
     }
 
     /// Checks the holdings database against the backing's records, and the backing wins:
@@ -110,25 +134,36 @@ impl<B: Backing> Keeping<B> {
     /// deadline.
     ///
     /// The records are read without the write lock, which a large listing would hold for long.
-    /// If anything was written meanwhile they may be stale, and nothing is changed: `Ok(None)`,
-    /// for the next pass to retry. A backing that keeps no records (disk) changes nothing either.
+    /// The records of a blob written meanwhile may be stale, so that blob is left as it is, for
+    /// the next pass; every other blob is checked, so a server that is never idle still heals.
+    /// A backing that keeps no records (disk) changes nothing: `Ok(None)`.
     ///
     /// # Errors
     /// Fails if the records cannot be read, or on a database or backing error.
     pub fn reconcile(&self, now: u64) -> Result<Option<Reconciled>, Box<dyn std::error::Error>> {
-        let writes = self.writes.load(Ordering::SeqCst);
-        let Some(records) = self.backing.records()? else {
+        let _one = self
+            .reconciling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *self.touched_while_reading() = Some(HashSet::new());
+        let records = self.backing.records();
+        let mut writing = self.writing();
+        let touched = self.touched_while_reading().take().unwrap_or_default();
+        let Some(records) = records? else {
             return Ok(None);
         };
-        let _writing = self.locked();
-        if self.writes.load(Ordering::SeqCst) != writes {
-            return Ok(None);
-        }
         let mut dead = HashSet::new();
+        let mut expired = Vec::new();
         let mut live = Vec::with_capacity(records.len());
         for (hash, record) in records {
-            if record.expires_at <= now || self.taken_down.contains(&hash) {
+            if touched.contains(&hash) {
+                continue;
+            }
+            if self.taken_down.contains(&hash) {
                 dead.insert(hash);
+            } else if record.expires_at <= now {
+                dead.insert(hash.clone());
+                expired.push((hash, record.owner));
             } else {
                 live.push((hash, record));
             }
@@ -136,12 +171,16 @@ impl<B: Backing> Keeping<B> {
         for (hash, _) in &live {
             dead.remove(hash);
         }
-        let reconciled = self.holdings.reconcile(&live)?;
-        // Nothing else will ever end the records of a blob the database does not know.
+        let reconciled = self.holdings.reconcile(&live, &touched)?;
+        // Nothing else will ever end the records of a blob the database does not know, or an
+        // expired record the database never had.
         for hash in &dead {
             self.backing.remove(hash)?;
         }
-        self.collect_unheld(now)?;
+        for (hash, owner) in expired.iter().filter(|(hash, _)| !dead.contains(hash)) {
+            self.backing.end_holding(hash, owner)?;
+        }
+        self.collect_unheld(&mut writing, now)?;
         if reconciled != Reconciled::default() {
             eprintln!(
                 "holdings checked against the backing: {} added, {} dropped, {} corrected",
@@ -185,41 +224,37 @@ impl<B: Backing> Keeping<B> {
     ///
     /// # Errors
     /// An acceptance refusal, or an internal error with nothing recorded.
-    pub fn accept(
-        &self,
-        hash: &BlobHash,
-        content_type: &str,
-        bytes: &[u8],
-        owner: &str,
-        payment: &Payment,
-        now: u64,
-    ) -> Result<Recorded, ApiError> {
-        let size = bytes.len() as u64;
+    pub fn accept(&self, blob: &PaidBlob, now: u64) -> Result<Recorded, ApiError> {
+        let (hash, bytes) = (&blob.hash, &blob.bytes[..]);
         let candidate = Candidate {
-            size,
-            content_type: content_type.to_owned(),
+            size: blob.size(),
+            content_type: blob.content_type.clone(),
             hash: Some(hash.clone()),
         };
-        let _writing = self.writing();
+        // The deadline covers the whole write, waiting for the lock included: a write that cannot
+        // finish inside it is refused before anything is recorded.
+        let until = self
+            .backing
+            .write_deadline()
+            .map(|deadline| Instant::now() + deadline);
+        let Some(mut writing) = self.writing_until(until) else {
+            eprintln!("a paid write did not get the write lock before its deadline");
+            return Err(ApiError::NotKeptInTime);
+        };
         self.preflight(&candidate, now)?;
+        writing.touch(hash);
         let planned = self
             .holdings
-            .plan(
-                hash,
-                size,
-                content_type,
-                owner,
-                payment,
-                now,
-                self.retention_secs,
-            )
+            .plan(blob, now, self.retention_secs)
             .map_err(ApiError::internal)?;
         let kept = if planned.created {
-            self.backing.keep(hash, bytes, &planned.record)
+            self.backing.keep(hash, bytes, &planned.record, until)
         } else {
             // The bytes are already kept: only the holding changes, unless the backing lost them.
-            match self.backing.set_record(hash, &planned.record) {
-                Err(BackingError::NotFound(_)) => self.backing.keep(hash, bytes, &planned.record),
+            match self.backing.set_record(hash, &planned.record, until) {
+                Err(BackingError::NotFound(_)) => {
+                    self.backing.keep(hash, bytes, &planned.record, until)
+                }
                 other => other,
             }
         };
@@ -248,7 +283,8 @@ impl<B: Backing> Keeping<B> {
     /// [`ApiError::NotFound`] when no one holds the blob, [`ApiError::Forbidden`] when others do
     /// and `owner` does not.
     pub fn end_holding(&self, hash: &BlobHash, owner: &str, now: u64) -> Result<(), ApiError> {
-        let _writing = self.writing();
+        let mut writing = self.writing();
+        writing.touch(hash);
         self.backing
             .end_holding(hash, owner)
             .map_err(unavailable_or_internal)?;
@@ -272,7 +308,7 @@ impl<B: Backing> Keeping<B> {
         }
         // The holding is ended and reads already 404, so a failed collection is the sweep's to
         // retry, not a failed delete.
-        if let Err(e) = self.collect_unheld(now) {
+        if let Err(e) = self.collect_unheld(&mut writing, now) {
             eprintln!("collecting unheld blobs after a delete failed: {e}");
         }
         Ok(())
@@ -291,8 +327,9 @@ impl<B: Backing> Keeping<B> {
             listed.len(),
             listed.join(",")
         );
-        let _writing = self.writing();
+        let mut writing = self.writing();
         for hash in &self.taken_down {
+            writing.touch(hash);
             // Bytes with no row (a part-finished upload) go too.
             self.backing.remove(hash)?;
             let ended = self.holdings.end_all_holdings(hash)?;
@@ -300,24 +337,36 @@ impl<B: Backing> Keeping<B> {
                 eprintln!("takedown ended {ended} holding(s) on {hash}");
             }
         }
-        self.collect_unheld(now)?;
+        self.collect_unheld(&mut writing, now)?;
         Ok(())
     }
 
-    /// Ends the holdings expired at `now` and deletes the bytes of every blob left unheld.
+    /// Ends the holdings expired at `now`, in the backing too, and deletes the bytes of every
+    /// blob left unheld.
     /// Returns how many blobs were deleted.
     ///
     /// # Errors
     /// Fails on a database or file error; the next pass retries what was missed.
     pub fn sweep(&self, now: u64) -> Result<usize, Box<dyn std::error::Error>> {
-        let _writing = self.writing();
-        self.collect_unheld(now)
+        let mut writing = self.writing();
+        self.collect_unheld(&mut writing, now)
     }
 
-    /// The caller holds the write lock.
-    fn collect_unheld(&self, now: u64) -> Result<usize, Box<dyn std::error::Error>> {
+    /// Under the write lock `writing`.
+    fn collect_unheld(
+        &self,
+        writing: &mut Writing<'_>,
+        now: u64,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        // An expired holding on a blob another still keeps ends in the backing too, so its records
+        // track the live holdings; a blob left unheld is removed whole below.
+        for (hash, owner) in self.holdings.expired_on_kept_blobs(now)? {
+            writing.touch(&hash);
+            self.backing.end_holding(&hash, &owner)?;
+        }
         let unheld = self.holdings.sweep(now)?;
         for hash in &unheld {
+            writing.touch(hash);
             self.backing.remove(hash)?;
             self.holdings.forget(hash)?;
         }
@@ -380,16 +429,75 @@ impl<B: Backing> Keeping<B> {
     }
 }
 
-/// The write lock held for a write; counts the write when released.
+/// A lock that can be waited for until a deadline, which `std::sync::Mutex` cannot.
+#[derive(Default)]
+struct WriteLock {
+    held: Mutex<bool>,
+    freed: Condvar,
+}
+
+impl WriteLock {
+    /// Takes the lock, waiting for it until `until` (for ever with `None`); `None` if it is still
+    /// held then.
+    fn take(&self, until: Option<Instant>) -> Option<Locked<'_>> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        while *held {
+            held = match until {
+                None => self
+                    .freed
+                    .wait(held)
+                    .unwrap_or_else(PoisonError::into_inner),
+                Some(until) => {
+                    let left = until.checked_duration_since(Instant::now())?;
+                    self.freed
+                        .wait_timeout(held, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+            };
+        }
+        *held = true;
+        Some(Locked(self))
+    }
+}
+
+/// The write lock, held until dropped.
+struct Locked<'a>(&'a WriteLock);
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        *self.0.held.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        self.0.freed.notify_one();
+    }
+}
+
+/// The write lock held for a write, and the blobs it touched.
 struct Writing<'a> {
-    _lock: std::sync::MutexGuard<'a, ()>,
-    writes: &'a AtomicU64,
+    _lock: Locked<'a>,
+    touched: Vec<BlobHash>,
+    /// [`Keeping::touched`]: where the touched blobs go when the write is done.
+    reconciling: &'a Mutex<Option<HashSet<BlobHash>>>,
+}
+
+impl Writing<'_> {
+    /// Marks `hash` as changed by this write: a reconciliation reading meanwhile leaves it alone.
+    fn touch(&mut self, hash: &BlobHash) {
+        self.touched.push(hash.clone());
+    }
 }
 
 impl Drop for Writing<'_> {
     fn drop(&mut self) {
-        // Counted while the lock is still held: fields drop after this.
-        self.writes.fetch_add(1, Ordering::SeqCst);
+        // Told while the lock is still held, as fields drop after this: a reconciliation takes
+        // the set under the lock, so it never misses a write that finished before it looked.
+        if let Some(touched) = self
+            .reconciling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            touched.extend(self.touched.drain(..));
+        }
     }
 }
 
@@ -405,22 +513,12 @@ fn unavailable_or_internal(e: BackingError) -> ApiError {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::HeaderMap;
-
     use super::*;
     use crate::backing::HoldingRecord;
 
     const RETENTION: u64 = 100;
     const OWNER: &str = "aa";
     const OTHER: &str = "bb";
-
-    fn payment() -> Payment {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-toon-payer", "payer".parse().unwrap());
-        headers.insert("x-toon-amount", "1".parse().unwrap());
-        headers.insert("x-toon-chain", "evm:31337".parse().unwrap());
-        Payment::from_headers(&headers).unwrap()
-    }
 
     fn policy(cap: u64) -> Policy {
         Policy::new(1000, None, Some(cap))
@@ -431,15 +529,18 @@ mod tests {
         Keeping::open(dir, policy(cap), RETENTION, taken_down).unwrap()
     }
 
+    fn paid(owner: &str, bytes: &[u8]) -> PaidBlob {
+        PaidBlob {
+            hash: BlobHash::of(bytes),
+            bytes: axum::body::Bytes::copy_from_slice(bytes),
+            content_type: "text/plain".into(),
+            owner: owner.into(),
+            payment: Payment::example(),
+        }
+    }
+
     fn keep(keeping: &Keeping, owner: &str, bytes: &[u8], now: u64) -> Result<Recorded, ApiError> {
-        keeping.accept(
-            &BlobHash::of(bytes),
-            "text/plain",
-            bytes,
-            owner,
-            &payment(),
-            now,
-        )
+        keeping.accept(&paid(owner, bytes), now)
     }
 
     fn live(keeping: &Keeping, bytes: &[u8], now: u64) -> bool {
@@ -460,62 +561,230 @@ mod tests {
         assert_eq!(keeping.list(OWNER, 1001, None, None).unwrap().len(), 1);
     }
 
-    /// The disk backing, claiming to keep no records, that stops in `records` until let go.
-    struct EmptyWhenRead {
-        disk: DiskBacking,
+    /// A pause a test backing can make in one call: the call waits at `entered` until the test
+    /// has seen it arrive, then at `let_go` until the test lets it finish.
+    struct Pause {
         entered: std::sync::Barrier,
         let_go: std::sync::Barrier,
     }
 
-    impl Backing for EmptyWhenRead {
-        fn keep(&self, h: &BlobHash, b: &[u8], r: &HoldingRecord) -> Result<(), BackingError> {
-            self.disk.keep(h, b, r)
+    impl Pause {
+        fn new() -> Self {
+            Self {
+                entered: std::sync::Barrier::new(2),
+                let_go: std::sync::Barrier::new(2),
+            }
         }
-        fn set_record(&self, h: &BlobHash, r: &HoldingRecord) -> Result<(), BackingError> {
-            self.disk.set_record(h, r)
-        }
-        fn end_holding(&self, h: &BlobHash, owner: &str) -> Result<(), BackingError> {
-            self.disk.end_holding(h, owner)
-        }
-        fn remove(&self, h: &BlobHash) -> Result<(), BackingError> {
-            self.disk.remove(h)
-        }
-        fn fetch(&self, h: &BlobHash) -> Result<Vec<u8>, BackingError> {
-            self.disk.fetch(h)
-        }
-        fn records(&self) -> Result<Option<Vec<(BlobHash, HoldingRecord)>>, BackingError> {
+
+        fn hold(&self) {
             self.entered.wait();
             self.let_go.wait();
-            Ok(Some(Vec::new()))
+        }
+    }
+
+    /// The disk backing with what a test needs rigged: a write deadline, records it claims to
+    /// keep, the holdings it was told to end, and pauses in ending a holding or listing records.
+    #[derive(Default)]
+    struct Rigged {
+        disk: Option<DiskBacking>,
+        write_deadline: Option<std::time::Duration>,
+        records: Mutex<Option<Vec<(BlobHash, HoldingRecord)>>>,
+        ended: Mutex<Vec<(BlobHash, String)>>,
+        pause_ending: Option<Pause>,
+        pause_listing: Option<Pause>,
+    }
+
+    impl Rigged {
+        fn on(dir: &Path) -> Self {
+            Self {
+                disk: Some(DiskBacking::open(dir).unwrap()),
+                ..Self::default()
+            }
+        }
+
+        fn disk(&self) -> &DiskBacking {
+            self.disk.as_ref().unwrap()
+        }
+
+        fn ended(&self) -> Vec<(BlobHash, String)> {
+            self.ended.lock().unwrap().clone()
+        }
+    }
+
+    impl Backing for Rigged {
+        fn keep(
+            &self,
+            h: &BlobHash,
+            b: &[u8],
+            r: &HoldingRecord,
+            until: Option<Instant>,
+        ) -> Result<(), BackingError> {
+            self.disk().keep(h, b, r, until)
+        }
+        fn set_record(
+            &self,
+            h: &BlobHash,
+            r: &HoldingRecord,
+            until: Option<Instant>,
+        ) -> Result<(), BackingError> {
+            self.disk().set_record(h, r, until)
+        }
+        fn end_holding(&self, h: &BlobHash, owner: &str) -> Result<(), BackingError> {
+            if let Some(pause) = &self.pause_ending {
+                pause.hold();
+            }
+            self.ended
+                .lock()
+                .unwrap()
+                .push((h.clone(), owner.to_owned()));
+            self.disk().end_holding(h, owner)
+        }
+        fn remove(&self, h: &BlobHash) -> Result<(), BackingError> {
+            self.disk().remove(h)
+        }
+        fn fetch(&self, h: &BlobHash) -> Result<Vec<u8>, BackingError> {
+            self.disk().fetch(h)
+        }
+        fn records(&self) -> Result<Option<Vec<(BlobHash, HoldingRecord)>>, BackingError> {
+            if let Some(pause) = &self.pause_listing {
+                pause.hold();
+            }
+            Ok(self.records.lock().unwrap().clone())
         }
         fn status(&self) -> Result<crate::backing::BackingStatus, BackingError> {
-            self.disk.status()
+            self.disk().status()
+        }
+        fn write_deadline(&self) -> Option<std::time::Duration> {
+            self.write_deadline
+        }
+    }
+
+    fn rigged(dir: &Path, backing: Rigged) -> Keeping<Rigged> {
+        Keeping::with_backing(dir, backing, policy(1000), RETENTION, HashSet::new()).unwrap()
+    }
+
+    #[test]
+    fn a_paid_write_that_cannot_get_the_write_lock_inside_its_deadline_is_refused_unrecorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = rigged(
+            dir.path(),
+            Rigged {
+                write_deadline: Some(std::time::Duration::from_millis(100)),
+                pause_ending: Some(Pause::new()),
+                ..Rigged::on(dir.path())
+            },
+        );
+        keeping.accept(&paid(OWNER, b"held"), 1000).unwrap();
+        let pause = keeping.backing.pause_ending.as_ref().unwrap();
+        std::thread::scope(|scope| {
+            // A delete holds the write lock while the backing is slow to end the holding.
+            let deleting = scope.spawn(|| keeping.end_holding(&BlobHash::of(b"held"), OWNER, 1001));
+            pause.entered.wait();
+            let started = std::time::Instant::now();
+            let refused = keeping.accept(&paid(OWNER, b"waiting"), 1001);
+            let waited = started.elapsed();
+            pause.let_go.wait();
+            deleting.join().unwrap().unwrap();
+            assert!(
+                matches!(refused, Err(ApiError::NotKeptInTime)),
+                "{refused:?}"
+            );
+            assert!(
+                waited < std::time::Duration::from_secs(2),
+                "waited {waited:?}"
+            );
+        });
+        assert!(keeping.read(&BlobHash::of(b"waiting"), 1002).is_err());
+        assert!(keeping.list(OWNER, 1002, None, None).unwrap().is_empty());
+    }
+
+    fn record(owner: &str, expires_at: u64) -> HoldingRecord {
+        HoldingRecord {
+            owner: owner.into(),
+            expires_at,
+            size: 5,
+            content_type: "text/plain".into(),
+            uploaded: 900,
+            payment: Payment::example(),
         }
     }
 
     #[test]
-    fn records_read_while_a_write_happened_change_nothing() {
+    fn records_read_while_writes_happen_still_heal_every_blob_no_write_touched() {
         let dir = tempfile::tempdir().unwrap();
-        let backing = EmptyWhenRead {
-            disk: DiskBacking::open(dir.path()).unwrap(),
-            entered: std::sync::Barrier::new(2),
-            let_go: std::sync::Barrier::new(2),
-        };
-        let keeping =
-            Keeping::with_backing(dir.path(), backing, policy(1000), RETENTION, HashSet::new())
-                .unwrap();
-        let hash = BlobHash::of(b"hello");
+        let (missing, deleted) = (BlobHash::of(b"missing"), BlobHash::of(b"deleted"));
+        let keeping = rigged(
+            dir.path(),
+            Rigged {
+                // Read before the writes below: one holding the database lacks, and one a delete
+                // is about to end.
+                records: Mutex::new(Some(vec![
+                    (missing.clone(), record(OTHER, 2000)),
+                    (deleted.clone(), record(OWNER, 1000 + RETENTION)),
+                ])),
+                pause_listing: Some(Pause::new()),
+                ..Rigged::on(dir.path())
+            },
+        );
+        keeping.accept(&paid(OWNER, b"deleted"), 1000).unwrap();
         std::thread::scope(|scope| {
             let reconciling = scope.spawn(|| keeping.reconcile(1000).unwrap());
-            keeping.backing.entered.wait();
-            keeping
-                .accept(&hash, "text/plain", b"hello", OWNER, &payment(), 1000)
-                .unwrap();
-            keeping.backing.let_go.wait();
-            // The records were read before the upload: they would wrongly drop it.
-            assert_eq!(reconciling.join().unwrap(), None);
+            let pause = keeping.backing.pause_listing.as_ref().unwrap();
+            pause.entered.wait();
+            keeping.end_holding(&deleted, OWNER, 1000).unwrap();
+            keeping.accept(&paid(OWNER, b"uploaded"), 1000).unwrap();
+            pause.let_go.wait();
+            let reconciled = reconciling.join().unwrap();
+            assert_eq!(
+                reconciled,
+                Some(Reconciled {
+                    added: 1,
+                    dropped: 0,
+                    corrected: 0
+                })
+            );
         });
-        assert!(keeping.read(&hash, 1001).is_ok());
+        // The holding the database lacked is added; the stale records would have brought back
+        // the deleted blob and dropped the new upload, and did neither.
+        assert_eq!(keeping.list(OTHER, 1001, None, None).unwrap().len(), 1);
+        let owned: Vec<BlobHash> = keeping
+            .list(OWNER, 1001, None, None)
+            .unwrap()
+            .into_iter()
+            .map(|(hash, _)| hash)
+            .collect();
+        assert_eq!(owned, [BlobHash::of(b"uploaded")]);
+    }
+
+    #[test]
+    fn the_sweep_ends_an_expired_holding_in_the_backing_while_another_keeps_the_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = rigged(dir.path(), Rigged::on(dir.path()));
+        let hash = BlobHash::of(b"hello");
+        keeping.accept(&paid(OWNER, b"hello"), 1000).unwrap();
+        keeping.accept(&paid(OTHER, b"hello"), 1050).unwrap();
+        keeping.sweep(1000 + RETENTION).unwrap();
+        assert_eq!(keeping.backing.ended(), [(hash, OWNER.to_owned())]);
+    }
+
+    #[test]
+    fn reconciling_ends_an_expired_record_on_a_blob_another_record_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = BlobHash::of(b"shared");
+        let keeping = rigged(
+            dir.path(),
+            Rigged {
+                records: Mutex::new(Some(vec![
+                    (hash.clone(), record(OWNER, 999)),
+                    (hash.clone(), record(OTHER, 2000)),
+                ])),
+                ..Rigged::on(dir.path())
+            },
+        );
+        keeping.reconcile(1000).unwrap();
+        assert_eq!(keeping.backing.ended(), [(hash, OWNER.to_owned())]);
+        assert!(keeping.list(OWNER, 1000, None, None).unwrap().is_empty());
+        assert_eq!(keeping.list(OTHER, 1000, None, None).unwrap().len(), 1);
     }
 
     #[test]

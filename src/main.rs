@@ -1,4 +1,4 @@
-use blossom::backing::canister::CanisterBacking;
+use blossom::backing::canister::{CanisterBacking, SLOW_DEADLINE};
 use blossom::config::{Config, Task};
 use blossom::state::AppState;
 use blossom::{public, sweep, upload};
@@ -27,7 +27,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .keeping
             .reconcile(blossom::state::now())
             .map_err(|e| format!("the holdings could not be checked against the backing: {e}"))?;
-        blossom::funding::log_status(&state);
         Ok::<_, String>(state)
     })
     .await??;
@@ -48,11 +47,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// How long the copy command waits for the canister to confirm one blob. It is not a paid write,
-/// so no packet deadline bounds it; a write that still times out is reported and retried by the
-/// next run.
-const COPY_WRITE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// Runs the copy command: the disk deployment in the storage directory into the canister.
 async fn copy_to_canister(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let report = tokio::task::spawn_blocking(move || {
@@ -60,8 +54,9 @@ async fn copy_to_canister(config: Config) -> Result<(), Box<dyn std::error::Erro
             "copy-to-canister copies into the canister: set TOON_BLOB_BACKING=canister and its \
              settings",
         )?;
-        settings.write_deadline = settings.write_deadline.max(COPY_WRITE_DEADLINE);
-        let canister = CanisterBacking::connect(&settings, tokio::runtime::Handle::current())?;
+        // Not a paid write: a write that still times out is reported and retried by the next run.
+        settings.write_deadline = settings.write_deadline.max(SLOW_DEADLINE);
+        let (canister, _) = CanisterBacking::connect(&settings, tokio::runtime::Handle::current())?;
         eprintln!(
             "copying {} into canister {} as {}",
             config.storage_dir.display(),

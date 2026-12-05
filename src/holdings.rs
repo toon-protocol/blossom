@@ -1,6 +1,6 @@
 //! Blob metadata, holdings and kept reports, in SQLite.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::backing::HoldingRecord;
 use crate::hash::BlobHash;
+use crate::keeping::PaidBlob;
 use crate::payment::Payment;
 use crate::report::Report;
 
@@ -152,17 +153,8 @@ impl Holdings {
     ///
     /// # Errors
     /// Fails on a database error.
-    #[allow(clippy::too_many_arguments)]
-    pub fn plan(
-        &self,
-        hash: &BlobHash,
-        size: u64,
-        content_type: &str,
-        owner: &str,
-        payment: &Payment,
-        now: u64,
-        retention: u64,
-    ) -> rusqlite::Result<Planned> {
+    pub fn plan(&self, blob: &PaidBlob, now: u64, retention: u64) -> rusqlite::Result<Planned> {
+        let (hash, owner) = (&blob.hash, blob.owner.as_str());
         let live = self.live_blob(hash, now)?;
         let current: Option<u64> = self
             .db()
@@ -173,7 +165,7 @@ impl Holdings {
             )
             .optional()?;
         let created = live.is_none();
-        let (content_type, uploaded) = live.map_or((content_type.to_owned(), now), |b| {
+        let (content_type, uploaded) = live.map_or((blob.content_type.clone(), now), |b| {
             (b.content_type, b.uploaded)
         });
         Ok(Planned {
@@ -181,10 +173,10 @@ impl Holdings {
             record: HoldingRecord {
                 owner: owner.to_owned(),
                 expires_at: current.map_or(now, |c| c.max(now)) + retention,
-                size,
+                size: blob.size(),
                 content_type,
                 uploaded,
-                payment: payment.clone(),
+                payment: blob.payment.clone(),
             },
         })
     }
@@ -250,14 +242,19 @@ impl Holdings {
         })
     }
 
-    /// Makes the holdings exactly `records`, each a live holding: holdings missing are added,
-    /// holdings not among them are ended, and ones that differ are corrected, with each blob's
-    /// size, type and upload time taken from its records. Blobs left with no holding are for the
-    /// collection the caller runs next.
+    /// Makes the holdings exactly `records`, each a live holding, but for the blobs in `leave`,
+    /// whose holdings stay as they are: holdings missing are added, holdings not among them are
+    /// ended, and ones that differ are corrected, with each blob's size, type and upload time
+    /// taken from its records. Blobs left with no holding are for the collection the caller runs
+    /// next. `records` names no blob in `leave`.
     ///
     /// # Errors
     /// Fails on a database error; nothing is changed then.
-    pub fn reconcile(&self, records: &[(BlobHash, HoldingRecord)]) -> rusqlite::Result<Reconciled> {
+    pub fn reconcile(
+        &self,
+        records: &[(BlobHash, HoldingRecord)],
+        leave: &HashSet<BlobHash>,
+    ) -> rusqlite::Result<Reconciled> {
         let mut db = self.db();
         let tx = db.transaction()?;
         let mut held: HashMap<(String, String), Facts> = HashMap::new();
@@ -282,7 +279,10 @@ impl Holdings {
                 ))
             })?;
             for row in rows {
-                let (key, value) = row?;
+                let (key, value): ((String, String), Facts) = row?;
+                if BlobHash::parse(&key.0).is_some_and(|hash| leave.contains(&hash)) {
+                    continue;
+                }
                 held.insert(key, value);
             }
         }
@@ -422,6 +422,32 @@ impl Holdings {
         Ok(unheld.iter().filter_map(|h| BlobHash::parse(h)).collect())
     }
 
+    /// The holdings expired at `now` on blobs another holding still keeps live, as (blob, owner).
+    ///
+    /// # Errors
+    /// Fails on a database error.
+    pub fn expired_on_kept_blobs(&self, now: u64) -> rusqlite::Result<Vec<(BlobHash, String)>> {
+        let db = self.db();
+        let mut stmt = db.prepare(
+            "SELECT h.sha256, h.owner FROM holdings h
+             WHERE h.expires_at <= ?1 AND EXISTS (
+                 SELECT 1 FROM holdings l WHERE l.sha256 = h.sha256 AND l.expires_at > ?1
+             )
+             ORDER BY h.sha256, h.owner",
+        )?;
+        let rows = stmt.query_map(params![now], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut expired = Vec::new();
+        for row in rows {
+            let (hash, owner) = row?;
+            if let Some(hash) = BlobHash::parse(&hash) {
+                expired.push((hash, owner));
+            }
+        }
+        Ok(expired)
+    }
+
     /// Ends every owner's holding on the blob, live or not; returns how many were ended. The bytes
     /// are removed by the collection the caller runs next.
     ///
@@ -529,28 +555,13 @@ impl Holdings {
 mod tests {
     use super::*;
 
-    fn payment() -> Payment {
-        let headers: axum::http::HeaderMap = [
-            ("x-toon-payer", "p"),
-            ("x-toon-amount", "1010"),
-            ("x-toon-chain", "c"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
-        .collect();
-        Payment::from_headers(&headers).unwrap()
-    }
-
-    /// Plans and records, as Keeping does under its write lock.
+    /// Plans and records a one-byte blob, as Keeping does under its write lock.
     trait Record {
-        #[allow(clippy::too_many_arguments)]
         fn record(
             &self,
             hash: &BlobHash,
-            size: u64,
             content_type: &str,
             owner: &str,
-            payment: &Payment,
             now: u64,
             retention: u64,
         ) -> rusqlite::Result<Recorded>;
@@ -560,14 +571,19 @@ mod tests {
         fn record(
             &self,
             hash: &BlobHash,
-            size: u64,
             content_type: &str,
             owner: &str,
-            payment: &Payment,
             now: u64,
             retention: u64,
         ) -> rusqlite::Result<Recorded> {
-            let planned = self.plan(hash, size, content_type, owner, payment, now, retention)?;
+            let blob = PaidBlob {
+                hash: hash.clone(),
+                bytes: axum::body::Bytes::from_static(b"x"),
+                content_type: content_type.into(),
+                owner: owner.into(),
+                payment: Payment::example(),
+            };
+            let planned = self.plan(&blob, now, retention)?;
             self.record_plan(hash, &planned, now)
         }
     }
@@ -577,19 +593,19 @@ mod tests {
         let h = Holdings::init(Connection::open_in_memory().unwrap()).unwrap();
         let hash = BlobHash::of(b"x");
         assert_eq!(
-            h.record(&hash, 1, "text/plain", "o", &payment(), 100, 50)
+            h.record(&hash, "text/plain", "o", 100, 50)
                 .unwrap()
                 .expires_at,
             150
         );
         assert_eq!(
-            h.record(&hash, 1, "text/plain", "o", &payment(), 120, 50)
+            h.record(&hash, "text/plain", "o", 120, 50)
                 .unwrap()
                 .expires_at,
             200
         );
         assert_eq!(
-            h.record(&hash, 1, "text/plain", "o", &payment(), 500, 50)
+            h.record(&hash, "text/plain", "o", 500, 50)
                 .unwrap()
                 .expires_at,
             550
@@ -600,10 +616,8 @@ mod tests {
     fn holdings_of_two_owners_are_separate_and_sunset_is_the_latest() {
         let h = Holdings::init(Connection::open_in_memory().unwrap()).unwrap();
         let hash = BlobHash::of(b"x");
-        h.record(&hash, 1, "text/plain", "a", &payment(), 100, 50)
-            .unwrap();
-        h.record(&hash, 1, "text/plain", "b", &payment(), 200, 50)
-            .unwrap();
+        h.record(&hash, "text/plain", "a", 100, 50).unwrap();
+        h.record(&hash, "text/plain", "b", 200, 50).unwrap();
         assert_eq!(h.live_blob(&hash, 160).unwrap().unwrap().sunset, 250);
         assert!(h.live_blob(&hash, 250).unwrap().is_none());
     }
@@ -612,12 +626,9 @@ mod tests {
     fn sweep_ends_expired_holdings_and_returns_only_unheld_blobs() {
         let h = Holdings::init(Connection::open_in_memory().unwrap()).unwrap();
         let (x, y) = (BlobHash::of(b"x"), BlobHash::of(b"y"));
-        h.record(&x, 1, "text/plain", "a", &payment(), 100, 50)
-            .unwrap();
-        h.record(&x, 1, "text/plain", "b", &payment(), 200, 50)
-            .unwrap();
-        h.record(&y, 1, "text/plain", "a", &payment(), 100, 50)
-            .unwrap();
+        h.record(&x, "text/plain", "a", 100, 50).unwrap();
+        h.record(&x, "text/plain", "b", 200, 50).unwrap();
+        h.record(&y, "text/plain", "a", 100, 50).unwrap();
         assert_eq!(h.sweep(160).unwrap(), vec![y.clone()]);
         // Until forgotten, an unheld blob is listed again, so a failed delete is retried.
         assert_eq!(h.sweep(160).unwrap(), vec![y.clone()]);
@@ -631,10 +642,8 @@ mod tests {
     fn ending_a_holding_leaves_other_owners_and_list_shows_only_live_ones() {
         let h = Holdings::init(Connection::open_in_memory().unwrap()).unwrap();
         let hash = BlobHash::of(b"x");
-        h.record(&hash, 1, "text/plain", "a", &payment(), 100, 50)
-            .unwrap();
-        h.record(&hash, 1, "text/plain", "b", &payment(), 100, 100)
-            .unwrap();
+        h.record(&hash, "text/plain", "a", 100, 50).unwrap();
+        h.record(&hash, "text/plain", "b", 100, 100).unwrap();
         assert_eq!(h.list("a", 120, None, None).unwrap().len(), 1);
         assert!(!h.end_holding(&hash, "c", 120).unwrap());
         assert!(h.end_holding(&hash, "a", 120).unwrap());
@@ -650,11 +659,9 @@ mod tests {
         let h = Holdings::init(Connection::open_in_memory().unwrap()).unwrap();
         let (x, y) = (BlobHash::of(b"x"), BlobHash::of(b"y"));
         for owner in ["a", "b"] {
-            h.record(&x, 1, "text/plain", owner, &payment(), 100, 50)
-                .unwrap();
+            h.record(&x, "text/plain", owner, 100, 50).unwrap();
         }
-        h.record(&y, 1, "text/plain", "a", &payment(), 100, 50)
-            .unwrap();
+        h.record(&y, "text/plain", "a", 100, 50).unwrap();
         assert_eq!(h.end_all_holdings(&x).unwrap(), 2);
         assert!(h.live_blob(&x, 120).unwrap().is_none());
         assert_eq!(h.list("a", 120, None, None).unwrap().len(), 1);
@@ -668,8 +675,7 @@ mod tests {
         let h = Holdings::init(Connection::open_in_memory().unwrap()).unwrap();
         let blobs = [b"x", b"y", b"z"].map(|b| BlobHash::of(b));
         for (at, hash) in (100..).zip(&blobs) {
-            h.record(hash, 1, "text/plain", "a", &payment(), at, 50)
-                .unwrap();
+            h.record(hash, "text/plain", "a", at, 50).unwrap();
         }
         let page = |cursor: Option<&BlobHash>, limit| -> Vec<BlobHash> {
             h.list("a", 120, cursor, limit)
@@ -691,19 +697,13 @@ mod tests {
     fn sunset_is_the_latest_live_expiry_and_an_expired_blob_is_recorded_afresh() {
         let h = Holdings::init(Connection::open_in_memory().unwrap()).unwrap();
         let hash = BlobHash::of(b"x");
-        h.record(&hash, 1, "text/plain", "a", &payment(), 100, 50)
-            .unwrap();
-        h.record(&hash, 1, "text/plain", "a", &payment(), 100, 50)
-            .unwrap();
-        let b = h
-            .record(&hash, 1, "image/png", "b", &payment(), 120, 50)
-            .unwrap();
+        h.record(&hash, "text/plain", "a", 100, 50).unwrap();
+        h.record(&hash, "text/plain", "a", 100, 50).unwrap();
+        let b = h.record(&hash, "image/png", "b", 120, 50).unwrap();
         assert_eq!((b.expires_at, b.sunset), (170, 200));
         assert_eq!((b.content_type.as_str(), b.uploaded), ("text/plain", 100));
 
-        let again = h
-            .record(&hash, 1, "image/png", "a", &payment(), 300, 50)
-            .unwrap();
+        let again = h.record(&hash, "image/png", "a", 300, 50).unwrap();
         assert_eq!((again.expires_at, again.sunset), (350, 350));
         assert_eq!(
             (again.content_type.as_str(), again.uploaded),

@@ -198,30 +198,40 @@ The canister spends about 0.0274T cycles per GiB held per day, plus 0.00086T a d
 The blob app reads the canister's status at startup and after every sweep, and logs:
 
 ```
-canister status: cycles balance N, bytes held N, blob count N
+canister status: cycles balance N, bytes held N, blob count N, runway about D days
 ```
 
-Below `TOON_BLOB_CYCLES_WARNING_LEVEL` it also logs:
+The runway is how many days the balance pays for holding the bytes held now, at 317,500 cycles per
+GiB per second (the 13-node rate above). It is an estimate: it leaves out the canister's own small
+daily cost and the cost of uploads, and it moves with the network's prices. With nothing held it
+reads `runway unbounded (nothing held)`.
+
+When the runway is shorter than `TOON_BLOB_CYCLES_WARNING_DAYS` (default 120) it also logs:
 
 ```
-warning: the canister's cycles balance N is below the warning level L: top it up, or it is frozen and then deleted with every blob in it
+warning: the canister's cycles balance N covers about D days of holding the B bytes held, under the 120-day warning: top it up, or it is frozen and then deleted with every blob in it
 ```
 
 If the status can't be read (the canister is frozen, stopped or unreachable), it logs
 `warning: the canister's status could not be read: <error>` and carries on.
 
-**Tune the warning level.** Its default, 5T cycles (about $7 at the 2026-12-04 rate), was picked by
-an agent as a starting point. It was not worked out for your canister. The warning has to come
-while the balance is still above the freezing floor, with time left to act, so set it to at least:
+**Set the warning days.** The canister freezes once its balance falls below the freezing threshold,
+so the warning has to come before then, with time left to act:
 
 ```
-warning level = daily cost × (freezing threshold in days + days you need to notice and top up)
-daily cost    = 0.0274T × GiB held + 0.00086T
+warning days = freezing threshold in days + days you need to notice and top up
 ```
 
-At 90 days' threshold and 14 days to react, that is about 2.9T per GiB held. **5T stops being
-enough below 2 GiB held.** Above about 2 GiB the warning would only come once the canister is
-already frozen. Raise the level as the canister grows.
+The default, 120, is the 90-day threshold above plus 30 days. Raise it if you set a longer
+threshold or need longer to react. Because the runway is worked out from the bytes held, the
+warning keeps pace as the canister grows; you don't have to retune it.
+
+**A fixed level, if you want one.** `TOON_BLOB_CYCLES_WARNING_LEVEL` is optional and has no
+default. When set, the app also logs
+`warning: the canister's cycles balance N is below the warning level L: ...` below it. A fixed level
+does not grow with the canister. With a 90-day threshold and 14 days to react, a level has to be
+about 2.9T per GiB held, so 5T, for example, stops being enough **above** about 2 GiB held. The
+runway warning has no such limit.
 
 The blob app only logs. Nothing alerts you unless you watch the log, so point your log alerts at
 the word `warning:`.

@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{App, OPEN_CAP, Signer, now, random_blob, sha256_hex, status};
+use common::{App, OPEN_CAP, Signer, listed, now, random_blob, sha256_hex, status};
 use image::ImageEncoder;
 use reqwest::blocking::Response;
 
@@ -30,12 +30,7 @@ fn put_blob(
     body: &[u8],
     content_type: &str,
 ) -> (serde_json::Value, u64) {
-    let response = app
-        .upload(body)
-        .header("authorization", signer.upload_authorization(body))
-        .header("content-type", content_type)
-        .send()
-        .unwrap();
+    let response = app.upload_as(signer, body, content_type);
     assert!(matches!(status(&response), 200 | 201));
     let sunset = sunset_secs(&response);
     (response.json().unwrap(), sunset)
@@ -482,6 +477,78 @@ fn preflight(app: &App, body: &[u8], content_type: &str) -> (u16, Option<String>
     (status(&response), reason)
 }
 
+/// What the paid upload answers for `body` as `signer`: its status and `X-Reason`.
+fn paid_answer(
+    app: &App,
+    signer: &Signer,
+    body: &[u8],
+    content_type: &str,
+) -> (u16, Option<String>) {
+    let response = app.upload_as(signer, body, content_type);
+    let reason = response
+        .headers()
+        .get("x-reason")
+        .map(|v| v.to_str().unwrap().to_owned());
+    (status(&response), reason)
+}
+
+/// The preflight refuses `body` exactly as the paid upload then does: same status, same reason,
+/// and nothing kept.
+fn refused_alike(app: &App, body: &[u8], content_type: &str, expected: u16) {
+    let asked = preflight(app, body, content_type);
+    assert_eq!(asked.0, expected, "{asked:?}");
+    assert_eq!(
+        paid_answer(app, &Signer::random(), body, content_type),
+        asked
+    );
+    assert_eq!(status(&app.read(&sha256_hex(body)).send().unwrap()), 404);
+}
+
+/// The preflight accepts `body` and so does the paid upload.
+fn accepted_alike(app: &App, body: &[u8], content_type: &str) {
+    assert_eq!(preflight(app, body, content_type).0, 200);
+    let paid = paid_answer(app, &Signer::random(), body, content_type).0;
+    assert!(matches!(paid, 200 | 201), "the paid upload answered {paid}");
+}
+
+#[test]
+fn the_preflight_and_the_paid_upload_agree_on_the_size_limit() {
+    let app = App::start_with(&[OPEN_CAP[0], OPEN_CAP[1], "--max-blob-bytes", "100"]);
+    refused_alike(&app, &random_blob(101), "text/plain", 413);
+    accepted_alike(&app, &random_blob(100), "text/plain");
+}
+
+#[test]
+fn the_preflight_and_the_paid_upload_agree_on_the_content_type_allowlist() {
+    let app = App::start_with(&[
+        OPEN_CAP[0],
+        OPEN_CAP[1],
+        "--allowed-content-types",
+        "image/png",
+    ]);
+    refused_alike(&app, &random_blob(100), "text/plain", 415);
+    accepted_alike(&app, &random_blob(100), "image/png");
+}
+
+#[test]
+fn the_preflight_and_the_paid_upload_agree_on_the_storage_cap() {
+    let app = App::start_with(&["--storage-cap-bytes", "1500"]);
+    let kept = random_blob(1000);
+    accepted_alike(&app, &kept, "text/plain");
+    refused_alike(&app, &random_blob(1000), "text/plain", 507);
+    // A blob already kept takes no more room, so neither refuses it.
+    accepted_alike(&app, &kept, "text/plain");
+}
+
+#[test]
+fn the_preflight_and_the_paid_upload_agree_on_the_takedown_list() {
+    let listed = random_blob(100);
+    let hash = sha256_hex(&listed);
+    let app = App::start_with(&[OPEN_CAP[0], OPEN_CAP[1], "--blocked-blobs", &hash]);
+    refused_alike(&app, &listed, "text/plain", 403);
+    accepted_alike(&app, &random_blob(100), "text/plain");
+}
+
 #[test]
 fn the_default_size_limit_is_just_under_the_connectors_2_mib_cap() {
     let app = App::start();
@@ -536,12 +603,6 @@ fn delete(app: &App, hash: &str, authorization: Option<String>) -> Response {
 
 fn delete_authorization(signer: &Signer, hash: &str) -> String {
     signer.authorization("delete", hash, now() - 10, now() + 600)
-}
-
-fn listed(app: &App, pubkey: &str) -> Vec<serde_json::Value> {
-    let response = app.read(&format!("list/{pubkey}")).send().unwrap();
-    assert_eq!(status(&response), 200);
-    response.json().unwrap()
 }
 
 #[test]

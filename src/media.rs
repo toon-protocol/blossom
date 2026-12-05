@@ -119,7 +119,7 @@ pub async fn media(
         &state.config.domain(),
         "media",
     )?;
-    let claimed = crate::upload::claimed_hash(&parts.headers)?;
+    let claimed = crate::headers::claimed_hash(&parts.headers)?;
     if let Some(claimed) = &claimed
         && !authorization.covers(claimed)
     {
@@ -159,14 +159,12 @@ pub async fn media(
         .map_err(ApiError::internal)??;
 
     let hash = BlobHash::of(&optimized.bytes);
-    crate::upload::accept_and_hold(
-        &state,
-        Bytes::from(optimized.bytes),
+    let blob = crate::keeping::PaidBlob {
         hash,
-        optimized.content_type.to_owned(),
-        authorization,
+        bytes: Bytes::from(optimized.bytes),
+        content_type: optimized.content_type.to_owned(),
+        owner: authorization.owner().to_owned(),
         payment,
-        at,
-    )
-    .await
+    };
+    crate::upload::accept_and_hold(&state, blob, at).await
 }

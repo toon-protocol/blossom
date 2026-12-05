@@ -16,7 +16,7 @@ use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
-use crate::acceptance::{self, Candidate};
+use crate::acceptance::Candidate;
 use crate::auth::Authorization;
 use crate::error::{ApiError, read_body};
 use crate::hash::BlobHash;
@@ -119,7 +119,7 @@ pub async fn media(
         &state.config.domain(),
         "media",
     )?;
-    let claimed = acceptance::claimed_hash(&parts.headers)?;
+    let claimed = crate::upload::claimed_hash(&parts.headers)?;
     if let Some(claimed) = &claimed
         && !authorization.covers(claimed)
     {

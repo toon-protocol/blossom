@@ -9,7 +9,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer, ExposeHeaders};
 
-use crate::acceptance::{self, Candidate};
+use crate::acceptance::Candidate;
 use crate::auth::Authorization;
 use crate::descriptor::Descriptor;
 use crate::error::ApiError;
@@ -70,9 +70,9 @@ async fn preflight(
         .ok_or_else(|| ApiError::BadRequest("X-Content-Length is not a number".into()))?;
     let candidate = Candidate {
         size,
-        content_type: acceptance::declared_type(&headers, "x-content-type"),
+        content_type: crate::upload::declared_type(&headers, "x-content-type"),
         hash: Some(
-            acceptance::claimed_hash(&headers)?
+            crate::upload::claimed_hash(&headers)?
                 .ok_or_else(|| ApiError::BadRequest("X-SHA-256 is required".into()))?,
         ),
     };

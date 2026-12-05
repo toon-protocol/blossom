@@ -56,8 +56,8 @@ impl Keeping {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The acceptance check on `candidate`, with nothing kept: the free preflight, and the
-    /// media route's early refusal.
+    /// The acceptance check on `candidate` against what is kept at `now`, changing nothing: the
+    /// free preflight, and the media route's early refusal.
     ///
     /// # Errors
     /// The refusal the paid write would give.
@@ -118,7 +118,15 @@ impl Keeping {
                 now,
                 self.retention_secs,
             )
-            .map_err(ApiError::internal)
+            .map_err(|e| {
+                // Bytes no holding is on would never be swept, so a new blob's bytes go too.
+                if !matches!(self.holdings.live_blob(hash, now), Ok(Some(_)))
+                    && let Err(e) = self.files.remove(hash)
+                {
+                    eprintln!("removing the bytes of an unrecorded upload failed: {e}");
+                }
+                ApiError::internal(e)
+            })
     }
 
     /// Ends only `owner`'s holding on the blob; the bytes go when it was the last.
@@ -210,7 +218,7 @@ impl Keeping {
             .live_blob(hash, now)
             .map_err(ApiError::internal)?
             .ok_or(ApiError::NotFound)?;
-        let bytes = std::fs::read(self.files.path(hash)).map_err(|e| match e.kind() {
+        let bytes = self.files.get(hash).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => ApiError::NotFound,
             _ => ApiError::internal(e),
         })?;

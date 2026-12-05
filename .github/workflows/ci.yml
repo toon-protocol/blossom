@@ -21,7 +21,7 @@ jobs:
       - run: cargo test --locked --test compile_fail
       # The black-box suite starts the binary directly and talks only to its two ports.
       - run: cargo test --locked --test blackbox
-      # The bundle files: compose, connector.toml and the Caddyfile.
+      # The compose file: the blob app's half of the contract with the host bundle's connector.
       - run: cargo test --locked --test deploy_guard
 
   # The blob canister: built to wasm and tested under PocketIC. Kept apart from `gate`, which the

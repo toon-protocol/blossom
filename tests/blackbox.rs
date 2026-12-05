@@ -908,8 +908,8 @@ fn a_mirror_the_guard_refuses_is_refused() {
 
 #[test]
 fn a_mirror_of_the_connector_by_name_is_refused() {
-    // In a bundle the connector is `connector` on the compose network. Only a container can be
-    // given that name, so against the binary there is nothing to resolve.
+    // In the host bundle the connector is `connector` on a compose network. Only a container can
+    // be given that name, so against the binary there is nothing to resolve.
     if !App::is_image() {
         eprintln!("skipped: only a container resolves `connector`");
         return;

@@ -47,5 +47,4 @@ pocket-ic = "16.1"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
 serde_yaml_ng = "0.10"
-toml = "1"
 trybuild = "1"

@@ -30,7 +30,7 @@ Media optimization strips metadata and re-encodes, and keeps only the output. Th
 never stored. Optimizing must finish within `TOON_BLOB_MEDIA_DEADLINE_MS` (default 5 seconds,
 well inside the connector's packet deadline); slower work is refused `504` with an `R00` reason.
 Mirror fetches only public `https` addresses, checked on the resolved address and on every redirect,
-so it can never reach a service on the bundle's internal network.
+so it can never reach a service on the host bundle's internal network.
 
 ### Free, on the public host
 
@@ -97,29 +97,20 @@ is a second box; then Garage or SeaweedFS, not MinIO.
 
 ## Deployment
 
-Two modes, the same as the store's:
+The blob app ships no bundle of its own (ADR 0005). `deploy/docker-compose.yml` has one service,
+`blossom`, which joins the external `edge-blossom` network with the alias `blossom` and publishes no
+ports. The host bundle's connector creates that network and delivers to `blossom:3001`; its
+`connector.toml` and Caddyfile carry the blob app's routes and public host. Blobs are kept on the
+named volume `blob_data`. `tests/deploy_guard.rs` checks this file.
 
-- **Its own bundle**: `deploy/docker-compose.yml` stands up a connector (on an immutable pin of the
-  stock image), the blob app and Caddy. Its read-only `deploy/connector.toml` carries the three
-  routes at their devnet prices, each pointing at its handler on the write port. Blobs are kept on
-  the named volume `blob_data`. Only Caddy publishes ports; the write port is never published, and
-  `deploy/Caddyfile` proxies only the public port's methods and paths (and `/ilp` to the connector).
-- **Shared edge**: `deploy/docker-compose.shared-edge.yml` turns the blob app's own connector (and
-  Caddy) off and joins an `edge-blossom` network, leaving the blob app's image and settings alone.
-  The host bundle's connector joins that network, and its `connector.toml` and Caddyfile carry the
-  blob app's routes and public host.
-
-`tests/deploy_guard.rs` checks these files.
-
-On the devnet host the blob app runs in shared-edge mode from a checkout at `/root/blossom`, behind
-the relay's connector (the devnet's one connector, which carries the three routes) and the edge
-at `blossom.devnet.toonprotocol.dev`, which fronts the public port. `deploy/.env` there sets
-`DOMAIN`, `STORAGE_CAP_BYTES` and `COMPOSE_FILE=docker-compose.yml:docker-compose.shared-edge.yml`.
-`deploy/auto-apply.sh`, run every 5 minutes by `toon-auto-apply-blossom.timer`, fast-forwards to
-`main`, pulls and runs `up -d`, then checks that the app accepts connections on its public port. A
-merge here is live within one tick; a new `:release` image alone is picked up on the next merge.
-
-The blob app runs unchanged in either mode.
+On the devnet host the blob app runs from a checkout at `/root/blossom`, behind the relay's
+connector (the devnet's one connector, which carries the three routes) and the edge at
+`blossom.devnet.toonprotocol.dev`, which fronts the public port. `deploy/.env` there needs only
+`DOMAIN` and `STORAGE_CAP_BYTES`. `deploy/auto-apply.sh`, run every 5 minutes by
+`toon-auto-apply-blossom.timer`, fast-forwards to `main`, pulls and runs `docker compose -f
+docker-compose.yml up -d` (ignoring any `COMPOSE_FILE`), then checks that the app accepts
+connections on its public port. A merge here is live within one tick; a new `:release` image alone
+is picked up on the next merge.
 
 ## Build and release
 

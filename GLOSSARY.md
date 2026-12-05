@@ -11,12 +11,13 @@ This app: the one that keeps paid blobs and serves them by hash.
 _Avoid_: Blob server, Blossom server, media server, store
 
 **Bundle**:
-One connector and one or more TOON apps behind it, stood up by one compose file. Every app runs
-in a bundle of its own or in one shared with others, unchanged.
+One connector and the TOON apps behind it, stood up together. The blob app ships no bundle of its
+own: it runs behind another app's connector.
 _Avoid_: Stack, deployment
 
 **Shared edge**:
-Running the blob app behind another bundle's connector, with its own connector off.
+The external network (`edge-blossom`) the host bundle's connector delivers to the blob app on. It
+is no longer a mode.
 _Avoid_: Shared connector mode, co-hosting
 
 **Store**:

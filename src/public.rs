@@ -10,7 +10,6 @@ use serde::Deserialize;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer, ExposeHeaders};
 
 use crate::acceptance::Candidate;
-use crate::auth::Authorization;
 use crate::descriptor::Descriptor;
 use crate::error::ApiError;
 use crate::hash::BlobHash;
@@ -94,14 +93,7 @@ async fn delete_blob(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let at = now();
-    let authorization = Authorization::verify_for(
-        headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()),
-        at,
-        &state.config.domain(),
-        "delete",
-    )?;
+    let authorization = crate::auth::authorize(&headers, at, &state.config, Some("delete"))?;
     let hash = parse_name(&name).ok_or(ApiError::NotFound)?;
     if !authorization.covers(&hash) {
         return Err(ApiError::Unauthorized(

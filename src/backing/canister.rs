@@ -24,8 +24,9 @@ use crate::hash::BlobHash;
 /// consensus, in well under a second.
 const FETCH_DEADLINE: Duration = Duration::from_secs(5);
 
-/// How long a call made off the paid path (startup, listing every record) may take.
-const SLOW_DEADLINE: Duration = Duration::from_secs(60);
+/// How long a call made off the paid path may take: startup, listing every record, and each
+/// write of the copy command. No packet deadline bounds them.
+pub const SLOW_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Records asked for per page; the canister may send fewer.
 const PAGE_LIMIT: u64 = 1000;
@@ -140,7 +141,7 @@ impl CanisterClient {
         bounded(method, FETCH_DEADLINE, call).await
     }
 
-    /// Keeps `bytes` under `hash` with `record` as `key`'s holding, inside the write deadline.
+    /// Keeps `bytes` under `hash` with `record` as `owner`'s holding, inside the write deadline.
     ///
     /// # Errors
     /// [`BackingError::Unavailable`] when the canister does not confirm in time.
@@ -148,13 +149,13 @@ impl CanisterClient {
         &self,
         hash: &BlobHash,
         bytes: &[u8],
-        key: &str,
+        owner: &str,
         record: &[u8],
     ) -> Result<(), BackingError> {
         let arg = encode_args((
             Bytes::new(&digest(hash)),
             Bytes::new(bytes),
-            key,
+            owner,
             Bytes::new(record),
         ))
         .map_err(candid_error)?;
@@ -164,17 +165,17 @@ impl CanisterClient {
             .map_err(|e| refused("keep", &e))
     }
 
-    /// Sets `key`'s record on a blob already kept, inside the write deadline.
+    /// Sets `owner`'s record on a blob already kept, inside the write deadline.
     ///
     /// # Errors
     /// [`BackingError::NotFound`] when the canister holds no bytes for `hash`.
     pub async fn set_record(
         &self,
         hash: &BlobHash,
-        key: &str,
+        owner: &str,
         record: &[u8],
     ) -> Result<(), BackingError> {
-        let arg = encode_args((Bytes::new(&digest(hash)), key, Bytes::new(record)))
+        let arg = encode_args((Bytes::new(&digest(hash)), owner, Bytes::new(record)))
             .map_err(candid_error)?;
         let reply = self.update("set_record", arg, self.write_deadline).await?;
         match decode_one::<Result<(), SetRecordError>>(&reply).map_err(candid_error)? {
@@ -184,13 +185,13 @@ impl CanisterClient {
         }
     }
 
-    /// Ends `key`'s holding; the canister drops the bytes with the last one. Returns whether there
-    /// was such a holding.
+    /// Ends `owner`'s holding; the canister drops the bytes with the last one. Returns whether
+    /// there was such a holding.
     ///
     /// # Errors
     /// [`BackingError::Unavailable`] when the canister does not confirm in time.
-    pub async fn end(&self, hash: &BlobHash, key: &str) -> Result<bool, BackingError> {
-        let arg = encode_args((Bytes::new(&digest(hash)), key)).map_err(candid_error)?;
+    pub async fn end_holding(&self, hash: &BlobHash, owner: &str) -> Result<bool, BackingError> {
+        let arg = encode_args((Bytes::new(&digest(hash)), owner)).map_err(candid_error)?;
         let reply = self.update("end", arg, self.write_deadline).await?;
         decode_one(&reply).map_err(candid_error)
     }
@@ -343,7 +344,8 @@ impl Backing for CanisterBacking {
     }
 
     fn end_holding(&self, hash: &BlobHash, owner: &str) -> Result<(), BackingError> {
-        self.runtime.block_on(self.client.end(hash, owner))?;
+        self.runtime
+            .block_on(self.client.end_holding(hash, owner))?;
         Ok(())
     }
 

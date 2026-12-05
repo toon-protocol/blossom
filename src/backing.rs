@@ -208,22 +208,16 @@ impl Backing for DiskBacking {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::HeaderMap;
-
     use super::*;
 
     fn record() -> HoldingRecord {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-toon-payer", "payer".parse().unwrap());
-        headers.insert("x-toon-amount", "1".parse().unwrap());
-        headers.insert("x-toon-chain", "evm:31337".parse().unwrap());
         HoldingRecord {
             owner: "aa".into(),
             expires_at: 100,
             size: 5,
             content_type: "text/plain".into(),
             uploaded: 0,
-            payment: Payment::from_headers(&headers).unwrap(),
+            payment: Payment::example(),
         }
     }
 

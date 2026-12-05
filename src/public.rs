@@ -70,9 +70,9 @@ async fn preflight(
         .ok_or_else(|| ApiError::BadRequest("X-Content-Length is not a number".into()))?;
     let candidate = Candidate {
         size,
-        content_type: crate::upload::declared_type(&headers, "x-content-type"),
+        content_type: crate::headers::declared_type(&headers, "x-content-type"),
         hash: Some(
-            crate::upload::claimed_hash(&headers)?
+            crate::headers::claimed_hash(&headers)?
                 .ok_or_else(|| ApiError::BadRequest("X-SHA-256 is required".into()))?,
         ),
     };

@@ -22,6 +22,24 @@ pub use crate::holdings::{BlobInfo, Reconciled, Recorded};
 use crate::payment::Payment;
 use crate::report::Report;
 
+/// A paid write as Keeping takes it: the bytes and their hash, the type the client stated, the
+/// owner whose holding it is, and the connector's statement of what paid.
+#[derive(Clone, Debug)]
+pub struct PaidBlob {
+    pub hash: BlobHash,
+    pub bytes: axum::body::Bytes,
+    pub content_type: String,
+    pub owner: String,
+    pub payment: Payment,
+}
+
+impl PaidBlob {
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+}
+
 pub struct Keeping<B = DiskBacking> {
     backing: B,
     holdings: Holdings,
@@ -185,34 +203,18 @@ impl<B: Backing> Keeping<B> {
     ///
     /// # Errors
     /// An acceptance refusal, or an internal error with nothing recorded.
-    pub fn accept(
-        &self,
-        hash: &BlobHash,
-        content_type: &str,
-        bytes: &[u8],
-        owner: &str,
-        payment: &Payment,
-        now: u64,
-    ) -> Result<Recorded, ApiError> {
-        let size = bytes.len() as u64;
+    pub fn accept(&self, blob: &PaidBlob, now: u64) -> Result<Recorded, ApiError> {
+        let (hash, bytes) = (&blob.hash, &blob.bytes[..]);
         let candidate = Candidate {
-            size,
-            content_type: content_type.to_owned(),
+            size: blob.size(),
+            content_type: blob.content_type.clone(),
             hash: Some(hash.clone()),
         };
         let _writing = self.writing();
         self.preflight(&candidate, now)?;
         let planned = self
             .holdings
-            .plan(
-                hash,
-                size,
-                content_type,
-                owner,
-                payment,
-                now,
-                self.retention_secs,
-            )
+            .plan(blob, now, self.retention_secs)
             .map_err(ApiError::internal)?;
         let kept = if planned.created {
             self.backing.keep(hash, bytes, &planned.record)
@@ -405,22 +407,12 @@ fn unavailable_or_internal(e: BackingError) -> ApiError {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::HeaderMap;
-
     use super::*;
     use crate::backing::HoldingRecord;
 
     const RETENTION: u64 = 100;
     const OWNER: &str = "aa";
     const OTHER: &str = "bb";
-
-    fn payment() -> Payment {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-toon-payer", "payer".parse().unwrap());
-        headers.insert("x-toon-amount", "1".parse().unwrap());
-        headers.insert("x-toon-chain", "evm:31337".parse().unwrap());
-        Payment::from_headers(&headers).unwrap()
-    }
 
     fn policy(cap: u64) -> Policy {
         Policy::new(1000, None, Some(cap))
@@ -431,15 +423,18 @@ mod tests {
         Keeping::open(dir, policy(cap), RETENTION, taken_down).unwrap()
     }
 
+    fn paid(owner: &str, bytes: &[u8]) -> PaidBlob {
+        PaidBlob {
+            hash: BlobHash::of(bytes),
+            bytes: axum::body::Bytes::copy_from_slice(bytes),
+            content_type: "text/plain".into(),
+            owner: owner.into(),
+            payment: Payment::example(),
+        }
+    }
+
     fn keep(keeping: &Keeping, owner: &str, bytes: &[u8], now: u64) -> Result<Recorded, ApiError> {
-        keeping.accept(
-            &BlobHash::of(bytes),
-            "text/plain",
-            bytes,
-            owner,
-            &payment(),
-            now,
-        )
+        keeping.accept(&paid(owner, bytes), now)
     }
 
     fn live(keeping: &Keeping, bytes: &[u8], now: u64) -> bool {
@@ -508,9 +503,7 @@ mod tests {
         std::thread::scope(|scope| {
             let reconciling = scope.spawn(|| keeping.reconcile(1000).unwrap());
             keeping.backing.entered.wait();
-            keeping
-                .accept(&hash, "text/plain", b"hello", OWNER, &payment(), 1000)
-                .unwrap();
+            keeping.accept(&paid(OWNER, b"hello"), 1000).unwrap();
             keeping.backing.let_go.wait();
             // The records were read before the upload: they would wrongly drop it.
             assert_eq!(reconciling.join().unwrap(), None);

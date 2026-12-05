@@ -38,6 +38,14 @@ impl BlobFiles {
         self.blobs.join(&hash.as_str()[..2]).join(hash.as_str())
     }
 
+    /// Reads the blob's bytes.
+    ///
+    /// # Errors
+    /// Fails on an I/O error, [`io::ErrorKind::NotFound`] when the bytes are gone.
+    pub fn get(&self, hash: &BlobHash) -> io::Result<Vec<u8>> {
+        fs::read(self.path(hash))
+    }
+
     /// Writes `bytes` atomically: to a temporary file, synced and re-read to verify its hash, then
     /// renamed into place. A reader never sees a partial or mismatched blob.
     ///

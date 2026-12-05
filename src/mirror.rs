@@ -17,7 +17,6 @@ use axum::response::Response;
 use reqwest::Url;
 use serde::Deserialize;
 
-use crate::acceptance;
 use crate::auth::Authorization;
 use crate::error::{ApiError, read_body};
 use crate::hash::BlobHash;
@@ -116,7 +115,7 @@ async fn fetch(state: &AppState, mut url: Url) -> Result<(Bytes, String), ApiErr
             return Err(ApiError::TooLarge(limit));
         }
         let content_type =
-            acceptance::declared_type(response.headers(), header::CONTENT_TYPE.as_str());
+            crate::upload::declared_type(response.headers(), header::CONTENT_TYPE.as_str());
         // Streamed, so a source that lies about (or omits) its length is cut off at the limit.
         let mut body = Vec::new();
         while let Some(chunk) = response

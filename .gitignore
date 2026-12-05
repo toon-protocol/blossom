@@ -1,2 +1,4 @@
 target/
 .sandcastle/node_modules/
+canister/target/
+.pocket-ic/

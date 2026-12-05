@@ -7,6 +7,7 @@
 
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub mod canister;
 pub mod record;
@@ -56,22 +57,31 @@ impl From<io::Error> for BackingError {
 /// backing need not order writes itself.
 pub trait Backing: Send + Sync {
     /// Keeps the bytes, named by `hash`, with `record` as a holding on them. Keeping the same
-    /// bytes again does not store them twice.
+    /// bytes again does not store them twice. A paid write gives `until`, the end of its
+    /// [`Backing::write_deadline`]; with `None` the backing bounds the call itself.
     ///
     /// # Errors
-    /// Nothing is kept when this fails.
+    /// Nothing is kept when this fails; [`BackingError::Unavailable`] when it is not confirmed by
+    /// `until`.
     fn keep(
         &self,
         hash: &BlobHash,
         bytes: &[u8],
         record: &HoldingRecord,
+        until: Option<Instant>,
     ) -> Result<(), BackingError>;
 
-    /// Sets `record` on a blob already kept, replacing that owner's record if there is one.
+    /// Sets `record` on a blob already kept, replacing that owner's record if there is one;
+    /// `until` as for [`Backing::keep`].
     ///
     /// # Errors
     /// The record is unchanged when this fails.
-    fn set_record(&self, hash: &BlobHash, record: &HoldingRecord) -> Result<(), BackingError>;
+    fn set_record(
+        &self,
+        hash: &BlobHash,
+        record: &HoldingRecord,
+        until: Option<Instant>,
+    ) -> Result<(), BackingError>;
 
     /// Ends `owner`'s holding on the blob. A backing that keeps records drops the bytes with the
     /// last one.
@@ -105,6 +115,12 @@ pub trait Backing: Send + Sync {
     /// # Errors
     /// Fails if the backing cannot be read.
     fn status(&self) -> Result<BackingStatus, BackingError>;
+
+    /// How long a paid write may take in all, from the moment Keeping takes it, waiting for the
+    /// write lock included; `None` when nothing bounds it.
+    fn write_deadline(&self) -> Option<Duration> {
+        None
+    }
 }
 
 impl<B: Backing + ?Sized> Backing for Box<B> {
@@ -113,12 +129,18 @@ impl<B: Backing + ?Sized> Backing for Box<B> {
         hash: &BlobHash,
         bytes: &[u8],
         record: &HoldingRecord,
+        until: Option<Instant>,
     ) -> Result<(), BackingError> {
-        (**self).keep(hash, bytes, record)
+        (**self).keep(hash, bytes, record, until)
     }
 
-    fn set_record(&self, hash: &BlobHash, record: &HoldingRecord) -> Result<(), BackingError> {
-        (**self).set_record(hash, record)
+    fn set_record(
+        &self,
+        hash: &BlobHash,
+        record: &HoldingRecord,
+        until: Option<Instant>,
+    ) -> Result<(), BackingError> {
+        (**self).set_record(hash, record, until)
     }
 
     fn end_holding(&self, hash: &BlobHash, owner: &str) -> Result<(), BackingError> {
@@ -139,6 +161,10 @@ impl<B: Backing + ?Sized> Backing for Box<B> {
 
     fn status(&self) -> Result<BackingStatus, BackingError> {
         (**self).status()
+    }
+
+    fn write_deadline(&self) -> Option<Duration> {
+        (**self).write_deadline()
     }
 }
 
@@ -172,13 +198,19 @@ impl Backing for DiskBacking {
         hash: &BlobHash,
         bytes: &[u8],
         _record: &HoldingRecord,
+        _until: Option<Instant>,
     ) -> Result<(), BackingError> {
         self.files
             .put(hash, bytes)
             .map_err(|e| BackingError::Failed(Box::new(e)))
     }
 
-    fn set_record(&self, _hash: &BlobHash, _record: &HoldingRecord) -> Result<(), BackingError> {
+    fn set_record(
+        &self,
+        _hash: &BlobHash,
+        _record: &HoldingRecord,
+        _until: Option<Instant>,
+    ) -> Result<(), BackingError> {
         Ok(())
     }
 
@@ -226,7 +258,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let disk = DiskBacking::open(dir.path()).unwrap();
         for bytes in [&b"hello"[..], b"hi", b"hello"] {
-            disk.keep(&BlobHash::of(bytes), bytes, &record()).unwrap();
+            disk.keep(&BlobHash::of(bytes), bytes, &record(), None)
+                .unwrap();
         }
         assert_eq!(
             disk.status().unwrap(),
@@ -245,7 +278,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let disk = DiskBacking::open(dir.path()).unwrap();
         let hash = BlobHash::of(b"hello");
-        disk.keep(&hash, b"hello", &record()).unwrap();
+        disk.keep(&hash, b"hello", &record(), None).unwrap();
         assert!(disk.records().unwrap().is_none());
         assert_eq!(disk.fetch(&hash).unwrap(), b"hello");
         disk.remove(&hash).unwrap();

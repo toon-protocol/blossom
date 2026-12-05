@@ -102,7 +102,7 @@ fn copy_blob(
     let mut bytes_sent = bytes_kept;
     for record in missing {
         if bytes_sent {
-            match target.set_record(hash, record) {
+            match target.set_record(hash, record, None) {
                 // The target lost the bytes since it listed its records: send them.
                 Err(BackingError::NotFound(_)) => {}
                 other => {
@@ -117,7 +117,7 @@ fn copy_blob(
             return Err(format!("the bytes on disk hash to {actual}"));
         }
         target
-            .keep(hash, &bytes, record)
+            .keep(hash, &bytes, record, None)
             .map_err(|e| e.to_string())?;
         bytes_sent = true;
     }

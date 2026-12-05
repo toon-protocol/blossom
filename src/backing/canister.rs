@@ -8,7 +8,7 @@
 //! The holding key is the owner, so one owner has one record per blob, as in the database.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use candid::{CandidType, Deserialize, Nat, Principal, decode_one, encode_args, encode_one};
 use ic_agent::identity::{BasicIdentity, Secp256k1Identity};
@@ -141,7 +141,7 @@ impl CanisterClient {
         bounded(method, FETCH_DEADLINE, call).await
     }
 
-    /// Keeps `bytes` under `hash` with `record` as `owner`'s holding, inside the write deadline.
+    /// Keeps `bytes` under `hash` with `record` as `owner`'s holding, inside `deadline`.
     ///
     /// # Errors
     /// [`BackingError::Unavailable`] when the canister does not confirm in time.
@@ -151,6 +151,7 @@ impl CanisterClient {
         bytes: &[u8],
         owner: &str,
         record: &[u8],
+        deadline: Duration,
     ) -> Result<(), BackingError> {
         let arg = encode_args((
             Bytes::new(&digest(hash)),
@@ -159,13 +160,13 @@ impl CanisterClient {
             Bytes::new(record),
         ))
         .map_err(candid_error)?;
-        let reply = self.update("keep", arg, self.write_deadline).await?;
+        let reply = self.update("keep", arg, deadline).await?;
         decode_one::<Result<(), KeepError>>(&reply)
             .map_err(candid_error)?
             .map_err(|e| refused("keep", &e))
     }
 
-    /// Sets `owner`'s record on a blob already kept, inside the write deadline.
+    /// Sets `owner`'s record on a blob already kept, inside `deadline`.
     ///
     /// # Errors
     /// [`BackingError::NotFound`] when the canister holds no bytes for `hash`.
@@ -174,10 +175,11 @@ impl CanisterClient {
         hash: &BlobHash,
         owner: &str,
         record: &[u8],
+        deadline: Duration,
     ) -> Result<(), BackingError> {
         let arg = encode_args((Bytes::new(&digest(hash)), owner, Bytes::new(record)))
             .map_err(candid_error)?;
-        let reply = self.update("set_record", arg, self.write_deadline).await?;
+        let reply = self.update("set_record", arg, deadline).await?;
         match decode_one::<Result<(), SetRecordError>>(&reply).map_err(candid_error)? {
             Ok(()) => Ok(()),
             Err(SetRecordError::NotHeld) => Err(BackingError::NotFound(hash.clone())),
@@ -323,6 +325,14 @@ impl CanisterBacking {
     pub fn client(&self) -> &CanisterClient {
         &self.client
     }
+
+    /// What is left of a paid write's time until `until`, or the whole write deadline for a
+    /// write no packet deadline bounds.
+    fn time_left(&self, until: Option<Instant>) -> Duration {
+        until.map_or(self.client.write_deadline, |until| {
+            until.saturating_duration_since(Instant::now())
+        })
+    }
 }
 
 impl Backing for CanisterBacking {
@@ -331,16 +341,32 @@ impl Backing for CanisterBacking {
         hash: &BlobHash,
         bytes: &[u8],
         record: &HoldingRecord,
+        until: Option<Instant>,
     ) -> Result<(), BackingError> {
         let encoded = record::encode(record)?;
-        self.runtime
-            .block_on(self.client.keep(hash, bytes, &record.owner, &encoded))
+        let deadline = self.time_left(until);
+        self.runtime.block_on(
+            self.client
+                .keep(hash, bytes, &record.owner, &encoded, deadline),
+        )
     }
 
-    fn set_record(&self, hash: &BlobHash, record: &HoldingRecord) -> Result<(), BackingError> {
+    fn set_record(
+        &self,
+        hash: &BlobHash,
+        record: &HoldingRecord,
+        until: Option<Instant>,
+    ) -> Result<(), BackingError> {
         let encoded = record::encode(record)?;
-        self.runtime
-            .block_on(self.client.set_record(hash, &record.owner, &encoded))
+        let deadline = self.time_left(until);
+        self.runtime.block_on(
+            self.client
+                .set_record(hash, &record.owner, &encoded, deadline),
+        )
+    }
+
+    fn write_deadline(&self) -> Option<Duration> {
+        Some(self.client.write_deadline)
     }
 
     fn end_holding(&self, hash: &BlobHash, owner: &str) -> Result<(), BackingError> {

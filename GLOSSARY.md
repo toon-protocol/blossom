@@ -40,6 +40,12 @@ the write lock, and offers accepting a paid blob, ending a holding, takedown, sw
 and preflight. Every operation takes the current time.
 _Avoid_: Store, storage layer
 
+**Backing**:
+Where the blob app keeps blob bytes, under Keeping: either the **disk backing** (files on the
+server, with the holdings database as the only record) or the **canister backing** (the blob
+canister, which also keeps a copy of each holding). Nothing above Keeping knows which is in use.
+_Avoid_: Store, storage backend, provider
+
 **Owner**:
 The Nostr pubkey that signed the upload authorization behind a holding; the only party who may
 end that holding.

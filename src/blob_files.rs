@@ -66,6 +66,24 @@ impl BlobFiles {
         Ok(())
     }
 
+    /// The bytes and the number of blobs on disk.
+    ///
+    /// # Errors
+    /// Fails on an I/O error reading the blob directories.
+    pub fn status(&self) -> io::Result<crate::backing::BackingStatus> {
+        let mut status = crate::backing::BackingStatus {
+            bytes_held: 0,
+            blob_count: 0,
+        };
+        for prefix in fs::read_dir(&self.blobs)? {
+            for blob in fs::read_dir(prefix?.path())? {
+                status.bytes_held += blob?.metadata()?.len();
+                status.blob_count += 1;
+            }
+        }
+        Ok(status)
+    }
+
     /// Deletes the blob's bytes; a blob already gone is not an error.
     ///
     /// # Errors

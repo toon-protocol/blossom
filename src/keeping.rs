@@ -2,6 +2,10 @@
 //! takedown set and the write lock, so "bytes and holdings change together" is enforced in one
 //! place. Every operation takes the current time, read once per request by the caller.
 //!
+//! The bytes are reached only through a [`Backing`]; the disk backing is the default. The holdings
+//! database is the working copy Keeping queries. Every write goes to the backing first, then to the
+//! database, under the write lock.
+//!
 //! The operations block: routes call them from `spawn_blocking`.
 
 use std::collections::HashSet;
@@ -9,7 +13,7 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use crate::acceptance::{self, Candidate, Policy, Standing};
-use crate::blob_files::BlobFiles;
+use crate::backing::{Backing, BackingError, DiskBacking};
 use crate::error::ApiError;
 use crate::hash::BlobHash;
 use crate::holdings::Holdings;
@@ -17,8 +21,8 @@ pub use crate::holdings::{BlobInfo, Recorded};
 use crate::payment::Payment;
 use crate::report::Report;
 
-pub struct Keeping {
-    files: BlobFiles,
+pub struct Keeping<B = DiskBacking> {
+    backing: B,
     holdings: Holdings,
     /// The hashes the operator has taken down: refused by the acceptance check.
     taken_down: HashSet<BlobHash>,
@@ -31,6 +35,8 @@ pub struct Keeping {
 }
 
 impl Keeping {
+    /// Keeping on the disk backing, with its bytes and holdings database in `storage_dir`.
+    ///
     /// # Errors
     /// Fails if the storage directory or the holdings database cannot be opened.
     pub fn open(
@@ -39,9 +45,26 @@ impl Keeping {
         retention_secs: u64,
         taken_down: HashSet<BlobHash>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let backing = DiskBacking::open(storage_dir)?;
+        Keeping::with_backing(storage_dir, backing, policy, retention_secs, taken_down)
+    }
+}
+
+impl<B: Backing> Keeping<B> {
+    /// Keeping on `backing`, with its holdings database in `storage_dir`.
+    ///
+    /// # Errors
+    /// Fails if the storage directory or the holdings database cannot be opened.
+    pub fn with_backing(
+        storage_dir: &Path,
+        backing: B,
+        policy: Policy,
+        retention_secs: u64,
+        taken_down: HashSet<BlobHash>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(storage_dir)?;
         Ok(Self {
-            files: BlobFiles::open(storage_dir)?,
+            backing,
             holdings: Holdings::open(&storage_dir.join("blossom.db"))?,
             taken_down,
             policy,
@@ -107,9 +130,9 @@ impl Keeping {
         };
         let _writing = self.writing();
         self.preflight(&candidate, now)?;
-        self.files.put(hash, bytes).map_err(ApiError::internal)?;
-        self.holdings
-            .record(
+        let planned = self
+            .holdings
+            .plan(
                 hash,
                 size,
                 content_type,
@@ -118,15 +141,23 @@ impl Keeping {
                 now,
                 self.retention_secs,
             )
-            .map_err(|e| {
-                // Bytes no holding is on would never be swept, so a new blob's bytes go too.
-                if !matches!(self.holdings.live_blob(hash, now), Ok(Some(_)))
-                    && let Err(e) = self.files.remove(hash)
-                {
-                    eprintln!("removing the bytes of an unrecorded upload failed: {e}");
-                }
-                ApiError::internal(e)
-            })
+            .map_err(ApiError::internal)?;
+        if planned.created {
+            self.backing.keep(hash, bytes, &planned.record)
+        } else {
+            // The bytes are already kept: only the holding changes.
+            self.backing.set_record(hash, &planned.record)
+        }
+        .map_err(ApiError::internal)?;
+        self.holdings.record_plan(hash, &planned, now).map_err(|e| {
+            // Bytes no holding is on would never be swept, so a new blob's bytes go too.
+            if planned.created
+                && let Err(e) = self.backing.remove(hash)
+            {
+                eprintln!("removing the bytes of an unrecorded upload failed: {e}");
+            }
+            ApiError::internal(e)
+        })
     }
 
     /// Ends only `owner`'s holding on the blob; the bytes go when it was the last.
@@ -136,6 +167,9 @@ impl Keeping {
     /// and `owner` does not.
     pub fn end_holding(&self, hash: &BlobHash, owner: &str, now: u64) -> Result<(), ApiError> {
         let _writing = self.writing();
+        self.backing
+            .end_holding(hash, owner)
+            .map_err(ApiError::internal)?;
         if !self
             .holdings
             .end_holding(hash, owner, now)
@@ -177,9 +211,9 @@ impl Keeping {
         );
         let _writing = self.writing();
         for hash in &self.taken_down {
+            // Bytes with no row (a part-finished upload) go too.
+            self.backing.remove(hash)?;
             let ended = self.holdings.end_all_holdings(hash)?;
-            // A file with no row (a part-finished upload) goes too.
-            self.files.remove(hash)?;
             if ended > 0 {
                 eprintln!("takedown ended {ended} holding(s) on {hash}");
             }
@@ -202,7 +236,7 @@ impl Keeping {
     fn collect_unheld(&self, now: u64) -> Result<usize, Box<dyn std::error::Error>> {
         let unheld = self.holdings.sweep(now)?;
         for hash in &unheld {
-            self.files.remove(hash)?;
+            self.backing.remove(hash)?;
             self.holdings.forget(hash)?;
         }
         Ok(unheld.len())
@@ -218,9 +252,9 @@ impl Keeping {
             .live_blob(hash, now)
             .map_err(ApiError::internal)?
             .ok_or(ApiError::NotFound)?;
-        let bytes = self.files.get(hash).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => ApiError::NotFound,
-            _ => ApiError::internal(e),
+        let bytes = self.backing.fetch(hash).map_err(|e| match e {
+            BackingError::NotFound(_) => ApiError::NotFound,
+            BackingError::Failed(e) => ApiError::internal(e),
         })?;
         Ok((info, bytes))
     }
@@ -295,7 +329,7 @@ mod tests {
     }
 
     fn on_disk(keeping: &Keeping, bytes: &[u8]) -> bool {
-        keeping.files.path(&BlobHash::of(bytes)).exists()
+        keeping.backing.path(&BlobHash::of(bytes)).exists()
     }
 
     #[test]
@@ -402,7 +436,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hash = BlobHash::of(b"orphan");
         let keeping = open(dir.path(), 1000, &[&hash]);
-        keeping.files.put(&hash, b"orphan").unwrap();
+        std::fs::create_dir_all(keeping.backing.path(&hash).parent().unwrap()).unwrap();
+        std::fs::write(keeping.backing.path(&hash), b"orphan").unwrap();
         keeping.take_down(1000).unwrap();
         assert!(!on_disk(&keeping, b"orphan"));
     }

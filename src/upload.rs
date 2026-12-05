@@ -1,13 +1,11 @@
 //! The write port: `PUT /upload`, `PUT /mirror` and `PUT /media`, reached only through the connector.
 
-use std::sync::PoisonError;
-
-use crate::acceptance::{self, Candidate};
+use crate::acceptance;
 use crate::auth::Authorization;
 use crate::descriptor::Descriptor;
 use crate::error::{ApiError, read_body};
 use crate::hash::BlobHash;
-use crate::holdings::Recorded;
+use crate::keeping::Recorded;
 use crate::payment::Payment;
 use crate::state::{SharedState, now};
 use crate::sunset::{SUNSET, sunset_value};
@@ -70,8 +68,8 @@ async fn upload(State(state): State<SharedState>, request: Request) -> Result<Re
     .await
 }
 
-/// The part of a paid write every route shares: the acceptance check, the bytes, and the holding
-/// (new, or extended by the same rule), under the write lock. Answers with the descriptor and
+/// The part of a paid write every route shares: Keeping accepts the blob (acceptance check, bytes
+/// and holding). Answers with the descriptor and
 /// `Sunset`.
 pub(crate) async fn accept_and_hold(
     state: &SharedState,
@@ -83,38 +81,18 @@ pub(crate) async fn accept_and_hold(
     at: u64,
 ) -> Result<Response, ApiError> {
     let size = bytes.len() as u64;
-    let candidate = Candidate {
-        size,
-        content_type: content_type.clone(),
-        hash: Some(hash.clone()),
-    };
-    let retention = state.config.retention_secs;
-
     let job_state = state.clone();
     let job_hash = hash.clone();
-    let job_type = content_type.clone();
-    let recorded = tokio::task::spawn_blocking(move || -> Result<Recorded, ApiError> {
-        let _writing = job_state
-            .write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        acceptance::check(&job_state, &candidate, at)?;
-        job_state
-            .files
-            .put(&job_hash, &bytes)
-            .map_err(ApiError::internal)?;
-        job_state
-            .holdings
-            .record(
-                &job_hash,
-                size,
-                &job_type,
-                authorization.owner(),
-                &payment,
-                now(),
-                retention,
-            )
-            .map_err(ApiError::internal)
+    let job_type = content_type;
+    let recorded = tokio::task::spawn_blocking(move || {
+        job_state.keeping.accept(
+            &job_hash,
+            &job_type,
+            &bytes,
+            authorization.owner(),
+            &payment,
+            at,
+        )
     })
     .await
     .map_err(ApiError::internal)??;

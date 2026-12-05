@@ -34,6 +34,12 @@ One owner's paid claim on a blob, with its own expiry. A blob's bytes are kept w
 on it is live.
 _Avoid_: Lease, pin, copy, subscription
 
+**Keeping**:
+What the blob app keeps and for how long: the module that owns blob bytes, holdings, takedowns and
+the write lock, and offers accepting a paid blob, ending a holding, takedown, sweep, blob read, list
+and preflight. Every operation takes the current time.
+_Avoid_: Store, storage layer
+
 **Owner**:
 The Nostr pubkey that signed the upload authorization behind a holding; the only party who may
 end that holding.

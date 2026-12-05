@@ -1,0 +1,481 @@
+//! Keeping: what the blob app keeps and for how long. It owns the blob bytes, the holdings, the
+//! takedown set and the write lock, so "bytes and holdings change together" is enforced in one
+//! place. Every operation takes the current time, read once per request by the caller.
+//!
+//! The operations block: routes call them from `spawn_blocking`.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+
+use crate::acceptance::{self, Candidate, Policy, Standing};
+use crate::blob_files::BlobFiles;
+use crate::error::ApiError;
+use crate::hash::BlobHash;
+use crate::holdings::Holdings;
+pub use crate::holdings::{BlobInfo, Recorded};
+use crate::payment::Payment;
+use crate::report::Report;
+
+pub struct Keeping {
+    files: BlobFiles,
+    holdings: Holdings,
+    /// The hashes the operator has taken down: refused by the acceptance check.
+    taken_down: HashSet<BlobHash>,
+    policy: Policy,
+    retention_secs: u64,
+    /// Held while bytes and holdings change together, so a sweep never deletes the bytes of an
+    /// upload that is part-way recorded. A paid upload also runs its acceptance check under it, so
+    /// two uploads at once cannot both fit under the storage cap and together exceed it.
+    write_lock: Mutex<()>,
+}
+
+impl Keeping {
+    /// # Errors
+    /// Fails if the storage directory or the holdings database cannot be opened.
+    pub fn open(
+        storage_dir: &Path,
+        policy: Policy,
+        retention_secs: u64,
+        taken_down: HashSet<BlobHash>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        std::fs::create_dir_all(storage_dir)?;
+        Ok(Self {
+            files: BlobFiles::open(storage_dir)?,
+            holdings: Holdings::open(&storage_dir.join("blossom.db"))?,
+            taken_down,
+            policy,
+            retention_secs,
+            write_lock: Mutex::new(()),
+        })
+    }
+
+    fn writing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The acceptance check on `candidate`, with nothing kept: the free preflight, and the
+    /// media route's early refusal.
+    ///
+    /// # Errors
+    /// The refusal the paid write would give.
+    pub fn preflight(&self, candidate: &Candidate, now: u64) -> Result<(), ApiError> {
+        let already_kept = match &candidate.hash {
+            Some(hash) => self
+                .holdings
+                .live_blob(hash, now)
+                .map_err(ApiError::internal)?
+                .is_some(),
+            None => false,
+        };
+        let kept_bytes = self.holdings.kept_bytes(now).map_err(ApiError::internal)?;
+        acceptance::check(
+            &self.policy,
+            candidate,
+            &Standing {
+                taken_down: candidate
+                    .hash
+                    .as_ref()
+                    .is_some_and(|h| self.taken_down.contains(h)),
+                already_kept,
+                kept_bytes,
+            },
+        )
+    }
+
+    /// Accepts a paid blob: the acceptance check, the bytes, and the owner's holding (new, or
+    /// extended by the retention rule), together under the write lock.
+    ///
+    /// # Errors
+    /// An acceptance refusal, or an internal error with nothing recorded.
+    pub fn accept(
+        &self,
+        hash: &BlobHash,
+        content_type: &str,
+        bytes: &[u8],
+        owner: &str,
+        payment: &Payment,
+        now: u64,
+    ) -> Result<Recorded, ApiError> {
+        let size = bytes.len() as u64;
+        let candidate = Candidate {
+            size,
+            content_type: content_type.to_owned(),
+            hash: Some(hash.clone()),
+        };
+        let _writing = self.writing();
+        self.preflight(&candidate, now)?;
+        self.files.put(hash, bytes).map_err(ApiError::internal)?;
+        self.holdings
+            .record(
+                hash,
+                size,
+                content_type,
+                owner,
+                payment,
+                now,
+                self.retention_secs,
+            )
+            .map_err(ApiError::internal)
+    }
+
+    /// Ends only `owner`'s holding on the blob; the bytes go when it was the last.
+    ///
+    /// # Errors
+    /// [`ApiError::NotFound`] when no one holds the blob, [`ApiError::Forbidden`] when others do
+    /// and `owner` does not.
+    pub fn end_holding(&self, hash: &BlobHash, owner: &str, now: u64) -> Result<(), ApiError> {
+        let _writing = self.writing();
+        if !self
+            .holdings
+            .end_holding(hash, owner, now)
+            .map_err(ApiError::internal)?
+        {
+            // A blob no one holds is not here to delete; one held only by others is not yours.
+            if self
+                .holdings
+                .live_blob(hash, now)
+                .map_err(ApiError::internal)?
+                .is_none()
+            {
+                return Err(ApiError::NotFound);
+            }
+            return Err(ApiError::Forbidden(
+                "you hold nothing on this blob, so you cannot delete it".into(),
+            ));
+        }
+        // The holding is ended and reads already 404, so a failed collection is the sweep's to
+        // retry, not a failed delete.
+        if let Err(e) = self.collect_unheld(now) {
+            eprintln!("collecting unheld blobs after a delete failed: {e}");
+        }
+        Ok(())
+    }
+
+    /// Takes down every blob on the takedown list and logs the list in force. Blobs never held are
+    /// no-ops, so the list may name hashes this server has not seen. Run at startup.
+    ///
+    /// # Errors
+    /// Fails on a database or file error, which should stop startup: a listed blob must not stay up.
+    pub fn take_down(&self, now: u64) -> Result<(), Box<dyn std::error::Error>> {
+        let mut listed: Vec<&str> = self.taken_down.iter().map(BlobHash::as_str).collect();
+        listed.sort_unstable();
+        eprintln!(
+            "takedown list in force ({}): {}",
+            listed.len(),
+            listed.join(",")
+        );
+        let _writing = self.writing();
+        for hash in &self.taken_down {
+            let ended = self.holdings.end_all_holdings(hash)?;
+            // A file with no row (a part-finished upload) goes too.
+            self.files.remove(hash)?;
+            if ended > 0 {
+                eprintln!("takedown ended {ended} holding(s) on {hash}");
+            }
+        }
+        self.collect_unheld(now)?;
+        Ok(())
+    }
+
+    /// Ends the holdings expired at `now` and deletes the bytes of every blob left unheld.
+    /// Returns how many blobs were deleted.
+    ///
+    /// # Errors
+    /// Fails on a database or file error; the next pass retries what was missed.
+    pub fn sweep(&self, now: u64) -> Result<usize, Box<dyn std::error::Error>> {
+        let _writing = self.writing();
+        self.collect_unheld(now)
+    }
+
+    /// The caller holds the write lock.
+    fn collect_unheld(&self, now: u64) -> Result<usize, Box<dyn std::error::Error>> {
+        let unheld = self.holdings.sweep(now)?;
+        for hash in &unheld {
+            self.files.remove(hash)?;
+            self.holdings.forget(hash)?;
+        }
+        Ok(unheld.len())
+    }
+
+    /// A blob read: the blob's facts and bytes, if any holding on it is live at `now`.
+    ///
+    /// # Errors
+    /// [`ApiError::NotFound`] for a blob no live holding is on, or whose bytes are gone.
+    pub fn read(&self, hash: &BlobHash, now: u64) -> Result<(BlobInfo, Vec<u8>), ApiError> {
+        let info = self
+            .holdings
+            .live_blob(hash, now)
+            .map_err(ApiError::internal)?
+            .ok_or(ApiError::NotFound)?;
+        let bytes = std::fs::read(self.files.path(hash)).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => ApiError::NotFound,
+            _ => ApiError::internal(e),
+        })?;
+        Ok((info, bytes))
+    }
+
+    /// The blobs `owner` holds live at `now`, newest first, paged by `cursor` and `limit`.
+    ///
+    /// # Errors
+    /// Fails on a database error.
+    pub fn list(
+        &self,
+        owner: &str,
+        now: u64,
+        cursor: Option<&BlobHash>,
+        limit: Option<u32>,
+    ) -> Result<Vec<(BlobHash, BlobInfo)>, ApiError> {
+        self.holdings
+            .list(owner, now, cursor, limit)
+            .map_err(ApiError::internal)
+    }
+
+    /// Keeps a verified report for the operator; it changes nothing else.
+    ///
+    /// # Errors
+    /// Fails on a database error.
+    pub fn keep_report(&self, report: &Report, now: u64) -> Result<(), ApiError> {
+        self.holdings
+            .keep_report(report, now)
+            .map_err(ApiError::internal)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderMap;
+
+    use super::*;
+
+    const RETENTION: u64 = 100;
+    const OWNER: &str = "aa";
+    const OTHER: &str = "bb";
+
+    fn payment() -> Payment {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-toon-payer", "payer".parse().unwrap());
+        headers.insert("x-toon-amount", "1".parse().unwrap());
+        headers.insert("x-toon-chain", "evm:31337".parse().unwrap());
+        Payment::from_headers(&headers).unwrap()
+    }
+
+    fn policy(cap: u64) -> Policy {
+        Policy::new(1000, None, Some(cap))
+    }
+
+    fn open(dir: &Path, cap: u64, taken_down: &[&BlobHash]) -> Keeping {
+        let taken_down = taken_down.iter().map(|h| (*h).clone()).collect();
+        Keeping::open(dir, policy(cap), RETENTION, taken_down).unwrap()
+    }
+
+    fn keep(keeping: &Keeping, owner: &str, bytes: &[u8], now: u64) -> Result<Recorded, ApiError> {
+        keeping.accept(
+            &BlobHash::of(bytes),
+            "text/plain",
+            bytes,
+            owner,
+            &payment(),
+            now,
+        )
+    }
+
+    fn live(keeping: &Keeping, bytes: &[u8], now: u64) -> bool {
+        keeping.read(&BlobHash::of(bytes), now).is_ok()
+    }
+
+    fn on_disk(keeping: &Keeping, bytes: &[u8]) -> bool {
+        keeping.files.path(&BlobHash::of(bytes)).exists()
+    }
+
+    #[test]
+    fn a_kept_blob_reads_back_until_its_holding_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = open(dir.path(), 1000, &[]);
+        let recorded = keep(&keeping, OWNER, b"hello", 1000).unwrap();
+        assert!(recorded.created);
+        assert_eq!(recorded.sunset, 1000 + RETENTION);
+        let (info, bytes) = keeping
+            .read(&BlobHash::of(b"hello"), 1000 + RETENTION - 1)
+            .unwrap();
+        assert_eq!((info.size, bytes.as_slice()), (5, &b"hello"[..]));
+        assert!(!live(&keeping, b"hello", 1000 + RETENTION));
+    }
+
+    #[test]
+    fn the_sweep_deletes_the_bytes_of_an_expired_blob_and_only_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = open(dir.path(), 1000, &[]);
+        keep(&keeping, OWNER, b"hello", 1000).unwrap();
+        assert_eq!(keeping.sweep(1000 + RETENTION - 1).unwrap(), 0);
+        assert!(on_disk(&keeping, b"hello"));
+        assert_eq!(keeping.sweep(1000 + RETENTION).unwrap(), 1);
+        assert!(!on_disk(&keeping, b"hello"));
+        // Kept afresh after the sweep.
+        assert!(keep(&keeping, OWNER, b"hello", 2000).unwrap().created);
+        assert!(live(&keeping, b"hello", 2000));
+    }
+
+    #[test]
+    fn a_blob_outlives_its_first_holding_while_another_is_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = open(dir.path(), 1000, &[]);
+        keep(&keeping, OWNER, b"hello", 1000).unwrap();
+        let second = keep(&keeping, OTHER, b"hello", 1050).unwrap();
+        assert!(!second.created);
+        assert_eq!(second.sunset, 1050 + RETENTION);
+        keeping.sweep(1000 + RETENTION).unwrap();
+        assert!(on_disk(&keeping, b"hello"));
+        assert!(live(&keeping, b"hello", 1000 + RETENTION));
+        keeping.sweep(1050 + RETENTION).unwrap();
+        assert!(!on_disk(&keeping, b"hello"));
+    }
+
+    #[test]
+    fn the_bytes_go_when_the_last_holding_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = open(dir.path(), 1000, &[]);
+        let hash = BlobHash::of(b"hello");
+        keep(&keeping, OWNER, b"hello", 1000).unwrap();
+        keep(&keeping, OTHER, b"hello", 1000).unwrap();
+
+        keeping.end_holding(&hash, OWNER, 1001).unwrap();
+        assert!(on_disk(&keeping, b"hello"));
+        assert!(live(&keeping, b"hello", 1001));
+        assert!(matches!(
+            keeping.end_holding(&hash, OWNER, 1001),
+            Err(ApiError::Forbidden(_))
+        ));
+
+        keeping.end_holding(&hash, OTHER, 1002).unwrap();
+        assert!(!on_disk(&keeping, b"hello"));
+        assert!(!live(&keeping, b"hello", 1002));
+        assert!(matches!(
+            keeping.end_holding(&hash, OTHER, 1002),
+            Err(ApiError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn a_taken_down_blob_is_gone_after_a_restart_and_refused_from_then_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = BlobHash::of(b"hello");
+        {
+            let keeping = open(dir.path(), 1000, &[]);
+            keep(&keeping, OWNER, b"hello", 1000).unwrap();
+            keep(&keeping, OTHER, b"hello", 1000).unwrap();
+            keep(&keeping, OWNER, b"kept", 1000).unwrap();
+        }
+        let keeping = open(dir.path(), 1000, &[&hash]);
+        keeping.take_down(1001).unwrap();
+        assert!(!live(&keeping, b"hello", 1001));
+        assert!(!on_disk(&keeping, b"hello"));
+        assert_eq!(keeping.list(OWNER, 1001, None, None).unwrap().len(), 1);
+        assert!(live(&keeping, b"kept", 1001));
+        assert!(matches!(
+            keep(&keeping, OWNER, b"hello", 1002),
+            Err(ApiError::TakenDown)
+        ));
+        let candidate = Candidate {
+            size: 5,
+            content_type: "text/plain".into(),
+            hash: Some(hash),
+        };
+        assert!(matches!(
+            keeping.preflight(&candidate, 1002),
+            Err(ApiError::TakenDown)
+        ));
+    }
+
+    #[test]
+    fn a_takedown_removes_bytes_that_have_no_holding() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = BlobHash::of(b"orphan");
+        let keeping = open(dir.path(), 1000, &[&hash]);
+        keeping.files.put(&hash, b"orphan").unwrap();
+        keeping.take_down(1000).unwrap();
+        assert!(!on_disk(&keeping, b"orphan"));
+    }
+
+    #[test]
+    fn holdings_and_bytes_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        keep(&open(dir.path(), 1000, &[]), OWNER, b"hello", 1000).unwrap();
+        let keeping = open(dir.path(), 1000, &[]);
+        assert!(live(&keeping, b"hello", 1001));
+        assert!(!live(&keeping, b"hello", 1000 + RETENTION));
+    }
+
+    #[test]
+    fn the_storage_cap_counts_live_bytes_and_expired_ones_free_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = open(dir.path(), 8, &[]);
+        keep(&keeping, OWNER, b"12345", 1000).unwrap();
+        assert!(matches!(
+            keep(&keeping, OWNER, b"6789", 1000),
+            Err(ApiError::StorageFull)
+        ));
+        assert!(!on_disk(&keeping, b"6789"));
+        // The expired blob no longer counts.
+        keep(&keeping, OWNER, b"6789", 1000 + RETENTION).unwrap();
+    }
+
+    #[test]
+    fn an_existing_blob_is_never_refused_for_space_and_its_holding_is_extended() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = open(dir.path(), 5, &[]);
+        keep(&keeping, OWNER, b"12345", 1000).unwrap();
+        let again = keep(&keeping, OWNER, b"12345", 1050).unwrap();
+        assert!(!again.created);
+        assert_eq!(again.sunset, 1000 + RETENTION + RETENTION);
+        keep(&keeping, OTHER, b"12345", 1050).unwrap();
+    }
+
+    #[test]
+    fn with_no_cap_set_nothing_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = Keeping::open(
+            dir.path(),
+            Policy::new(1000, None, None),
+            RETENTION,
+            HashSet::new(),
+        )
+        .unwrap();
+        assert!(matches!(
+            keep(&keeping, OWNER, b"hello", 1000),
+            Err(ApiError::StorageFull)
+        ));
+    }
+
+    #[test]
+    fn a_refused_blob_leaves_no_bytes_and_no_holding() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = Keeping::open(
+            dir.path(),
+            Policy::new(1000, Some(&["image/png".to_owned()]), Some(1000)),
+            RETENTION,
+            HashSet::new(),
+        )
+        .unwrap();
+        assert!(matches!(
+            keep(&keeping, OWNER, b"hello", 1000),
+            Err(ApiError::UnsupportedType(_))
+        ));
+        assert!(!on_disk(&keeping, b"hello"));
+        assert!(keeping.list(OWNER, 1000, None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_list_holds_only_live_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = open(dir.path(), 1000, &[]);
+        keep(&keeping, OWNER, b"old", 1000).unwrap();
+        keep(&keeping, OWNER, b"new", 1060).unwrap();
+        let listed = |now| keeping.list(OWNER, now, None, None).unwrap().len();
+        assert_eq!(listed(1060), 2);
+        assert_eq!(listed(1000 + RETENTION), 1);
+        assert_eq!(listed(1060 + RETENTION), 0);
+    }
+}

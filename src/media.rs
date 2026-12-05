@@ -5,13 +5,12 @@
 //! picture still shows the right way up.
 
 use std::io::Cursor;
-use std::sync::PoisonError;
 use std::time::Duration;
 
-use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::header;
+use axum::response::Response;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
@@ -19,13 +18,10 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
 use crate::acceptance::{self, Candidate};
 use crate::auth::Authorization;
-use crate::descriptor::Descriptor;
 use crate::error::{ApiError, read_body};
 use crate::hash::BlobHash;
-use crate::holdings::Recorded;
 use crate::payment::Payment;
 use crate::state::{SharedState, now};
-use crate::sunset::{SUNSET, sunset_value};
 
 /// JPEG output quality.
 const JPEG_QUALITY: u8 = 85;
@@ -150,7 +146,7 @@ pub async fn media(
     };
     {
         let state = state.clone();
-        tokio::task::spawn_blocking(move || acceptance::check(&state, &input_candidate, at))
+        tokio::task::spawn_blocking(move || state.keeping.preflight(&input_candidate, at))
             .await
             .map_err(ApiError::internal)??;
     }
@@ -163,60 +159,14 @@ pub async fn media(
         .map_err(ApiError::internal)??;
 
     let hash = BlobHash::of(&optimized.bytes);
-    let size = optimized.bytes.len() as u64;
-    let content_type = optimized.content_type;
-    let candidate = Candidate {
-        size,
-        content_type: content_type.to_owned(),
-        hash: Some(hash.clone()),
-    };
-    let retention = state.config.retention_secs;
-    let job_state = state.clone();
-    let job_hash = hash.clone();
-    let recorded = tokio::task::spawn_blocking(move || -> Result<Recorded, ApiError> {
-        let _writing = job_state
-            .write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        acceptance::check(&job_state, &candidate, at)?;
-        job_state
-            .files
-            .put(&job_hash, &optimized.bytes)
-            .map_err(ApiError::internal)?;
-        job_state
-            .holdings
-            .record(
-                &job_hash,
-                size,
-                content_type,
-                authorization.owner(),
-                &payment,
-                now(),
-                retention,
-            )
-            .map_err(ApiError::internal)
-    })
+    crate::upload::accept_and_hold(
+        &state,
+        Bytes::from(optimized.bytes),
+        hash,
+        optimized.content_type.to_owned(),
+        authorization,
+        payment,
+        at,
+    )
     .await
-    .map_err(ApiError::internal)??;
-
-    let Recorded {
-        created,
-        content_type,
-        uploaded,
-        sunset,
-        ..
-    } = recorded;
-    let descriptor = Descriptor::new(
-        state.config.public_url(),
-        &hash,
-        size,
-        content_type,
-        uploaded,
-    );
-    let mut response = Json(descriptor).into_response();
-    if created {
-        *response.status_mut() = StatusCode::CREATED;
-    }
-    response.headers_mut().insert(SUNSET, sunset_value(sunset));
-    Ok(response)
 }

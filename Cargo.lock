@@ -287,7 +287,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "toml",
  "tower-http",
  "trybuild",
 ]

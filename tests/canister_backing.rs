@@ -9,19 +9,28 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{App, Canister, OPEN_CAP, Signer, canister_mode, random_blob, sha256_hex, status};
+use common::{
+    App, Canister, OPEN_CAP, Signer, canister_mode, now, random_blob, sha256_hex, status,
+};
 use reqwest::blocking::Response;
 
 /// An app on the canister backing with an open storage cap and `extra` settings, or `None` when
 /// the suite runs on disk.
 fn canister_app(extra: &[&str]) -> Option<App> {
-    if !canister_mode() {
-        eprintln!("canister backing only: set BLOSSOM_TEST_BACKING=canister");
+    if !canister_only() {
         return None;
     }
     let mut settings = OPEN_CAP.to_vec();
     settings.extend_from_slice(extra);
     Some(App::start_with(&settings))
+}
+
+/// Whether the suite runs on the canister backing; says so when it does not.
+fn canister_only() -> bool {
+    if !canister_mode() {
+        eprintln!("canister backing only: set BLOSSOM_TEST_BACKING=canister");
+    }
+    canister_mode()
 }
 
 fn upload(app: &App, signer: &Signer, body: &[u8]) -> Response {
@@ -303,8 +312,8 @@ fn a_blob_whose_bytes_on_disk_do_not_match_its_hash_fails_the_copy_and_is_not_co
     assert!(!output.status.success(), "{output:?}");
     assert_eq!(summary(&output), "copied 1 blob(s), skipped 0, failed 1");
     assert!(String::from_utf8_lossy(&output.stderr).contains(&bad_hash));
-    assert_eq!(canister.fetch(&sha256_hex(&good)), Some(good));
-    assert_eq!(canister.fetch(&bad_hash), None);
+    assert!(canister.holds(&sha256_hex(&good)));
+    assert!(!canister.holds(&bad_hash));
 }
 
 #[test]
@@ -344,8 +353,116 @@ fn expired_holdings_and_taken_down_blobs_are_not_copied() {
             (&sha256_hex(&kept), &late.pubkey()),
         ])
     );
-    assert_eq!(canister.fetch(&sha256_hex(&expired)), None);
-    assert_eq!(canister.fetch(&sha256_hex(&taken_down)), None);
+    assert!(!canister.holds(&sha256_hex(&expired)));
+    assert!(!canister.holds(&sha256_hex(&taken_down)));
+}
+
+#[test]
+fn uploading_a_held_blob_again_extends_the_holding_and_sends_no_bytes_to_the_canister() {
+    let Some(app) = canister_app(&[]) else { return };
+    let canister = app.canister().unwrap();
+    let (owner, second_owner) = (Signer::random(), Signer::random());
+    let body = random_blob(200_000);
+    let hash = sha256_hex(&body);
+    assert_eq!(status(&upload(&app, &owner, &body)), 201);
+    assert!(canister.bytes_sent() > 200_000);
+
+    for signer in [&owner, &second_owner] {
+        let before = canister.bytes_sent();
+        assert_eq!(status(&upload(&app, signer, &body)), 200);
+        let sent = canister.bytes_sent() - before;
+        assert!(
+            sent < 20_000,
+            "{sent} bytes went to the canister for a held blob"
+        );
+    }
+    // One copy of the bytes, one holding per owner on it.
+    assert!(canister.holds(&hash));
+    let mut keys = canister.holding_keys(&hash);
+    keys.sort();
+    let mut owners = vec![owner.pubkey(), second_owner.pubkey()];
+    owners.sort();
+    assert_eq!(keys, owners);
+}
+
+fn delete(app: &App, signer: &Signer, hash: &str) -> u16 {
+    let authorization = signer.authorization("delete", hash, now() - 10, now() + 600);
+    let response = app
+        .client
+        .delete(format!("{}/{hash}", app.public_url))
+        .header("authorization", authorization)
+        .send()
+        .unwrap();
+    status(&response)
+}
+
+#[test]
+fn one_of_two_owners_deleting_leaves_the_blob_and_the_second_removes_its_bytes_from_the_canister() {
+    let Some(app) = canister_app(&[]) else { return };
+    let canister = app.canister().unwrap();
+    let (first, second) = (Signer::random(), Signer::random());
+    let body = random_blob(1000);
+    let hash = sha256_hex(&body);
+    assert_eq!(status(&upload(&app, &first, &body)), 201);
+    assert_eq!(status(&upload(&app, &second, &body)), 200);
+
+    assert!(matches!(delete(&app, &first, &hash), 200 | 204));
+    assert_eq!(status(&app.read(&hash).send().unwrap()), 200);
+    assert!(canister.holds(&hash));
+    assert_eq!(canister.holding_keys(&hash), [second.pubkey()]);
+
+    assert!(matches!(delete(&app, &second, &hash), 200 | 204));
+    assert_eq!(status(&app.read(&hash).send().unwrap()), 404);
+    assert!(!canister.holds(&hash));
+    assert!(canister.holding_keys(&hash).is_empty());
+}
+
+#[test]
+fn after_the_last_holding_expires_the_sweep_removes_the_bytes_from_the_canister() {
+    if !canister_only() {
+        return;
+    }
+    // A three-second retention period, swept every second.
+    let app = App::start_short(3, 1);
+    let canister = app.canister().unwrap();
+    let body = random_blob(1000);
+    let hash = sha256_hex(&body);
+    assert_eq!(status(&upload(&app, &Signer::random(), &body)), 201);
+    assert!(canister.holds(&hash));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while canister.holds(&hash) || !canister.holding_keys(&hash).is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the canister still keeps the blob 30 s after its holding expired"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert_eq!(status(&app.read(&hash).send().unwrap()), 404);
+}
+
+#[test]
+fn a_takedown_removes_the_bytes_and_every_holding_from_the_canister_and_the_blob_stays_refused() {
+    let Some(app) = canister_app(&[]) else { return };
+    let (first, second) = (Signer::random(), Signer::random());
+    let (taken, kept) = (random_blob(1000), random_blob(1100));
+    let (hash, kept_hash) = (sha256_hex(&taken), sha256_hex(&kept));
+    assert_eq!(status(&upload(&app, &first, &taken)), 201);
+    assert_eq!(status(&upload(&app, &second, &taken)), 200);
+    assert_eq!(status(&upload(&app, &first, &kept)), 201);
+
+    let blocked = [OPEN_CAP[0], OPEN_CAP[1], "--blocked-blobs", &hash];
+    let app = app.restart_with(&blocked);
+    let canister = app.canister().unwrap();
+    assert!(!canister.holds(&hash));
+    assert!(canister.holding_keys(&hash).is_empty());
+    assert!(canister.holds(&kept_hash));
+
+    let app = app.restart_with(&blocked);
+    assert_eq!(status(&upload(&app, &first, &taken)), 403);
+    assert_eq!(status(&app.read(&hash).send().unwrap()), 404);
+    assert!(!app.canister().unwrap().holds(&hash));
+    assert_eq!(status(&app.read(&kept_hash).send().unwrap()), 200);
 }
 
 /// Prints how long paid writes and reads take end to end on the canister backing, for choosing

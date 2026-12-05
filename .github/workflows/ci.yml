@@ -44,6 +44,15 @@ jobs:
           bin=$(../scripts/fetch-pocket-ic.sh)
           echo "POCKET_IC_BIN=$bin" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked
+      # The blob app's black-box suite again, on the canister backing: every app it starts keeps
+      # its blobs in its own blob canister on a local PocketIC. Same tests, same assertions as the
+      # gate's run on disk, plus the canister-only ones.
+      - name: Black-box suite on the canister backing
+        working-directory: .
+        env:
+          BLOSSOM_TEST_BACKING: canister
+          BLOB_CANISTER_WASM: ${{ github.workspace }}/canister/target/wasm32-unknown-unknown/release/blob_canister.wasm
+        run: cargo test --locked --test blackbox --test canister_backing
 
   # The image is built once and both suites run against that same image, which `publish` then pushes.
   image:

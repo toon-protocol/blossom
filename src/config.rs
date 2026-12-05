@@ -15,6 +15,29 @@ const DEFAULT_MAX_BLOB_BYTES: u64 = 1_992_294;
 /// Well inside the connector's packet deadline.
 const DEFAULT_MEDIA_DEADLINE_MS: u64 = 5_000;
 
+/// How long a paid write may wait for the canister to confirm it. A canister update takes about
+/// 2 s on mainnet; this leaves room for a slow round while a media write (optimizing, then
+/// keeping) still fits inside the shortest packet deadline a client sets (10 s, less 1 s a hop).
+pub const DEFAULT_CANISTER_WRITE_DEADLINE_MS: u64 = 3_000;
+
+/// Where the blob app keeps blob bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum BackingKind {
+    /// Files under the storage directory.
+    Disk,
+    /// A blob canister on the Internet Computer.
+    Canister,
+}
+
+/// The settings of the canister backing, each one present.
+#[derive(Clone, Debug)]
+pub struct CanisterSettings {
+    pub canister_id: String,
+    pub ic_url: String,
+    pub identity_file: PathBuf,
+    pub write_deadline: std::time::Duration,
+}
+
 /// Settings: each is an environment variable and a matching flag.
 #[derive(Clone, Debug, Parser)]
 #[command(version, about = "The TOON Protocol blob app")]
@@ -79,6 +102,32 @@ pub struct Config {
     /// inside the connector's packet deadline: past it the request is refused with `R00`.
     #[arg(long, env = "TOON_BLOB_MEDIA_DEADLINE_MS", default_value_t = DEFAULT_MEDIA_DEADLINE_MS)]
     pub media_deadline_ms: u64,
+
+    /// Where blob bytes are kept: `disk` (the default) or `canister`.
+    #[arg(long, env = "TOON_BLOB_BACKING", value_enum, default_value_t = BackingKind::Disk)]
+    pub backing: BackingKind,
+
+    /// The blob canister's id, for the canister backing.
+    #[arg(long, env = "TOON_BLOB_CANISTER_ID")]
+    pub canister_id: Option<String>,
+
+    /// The network address the canister is reached at, for the canister backing. Only a loopback
+    /// address is trusted to state its own root key: a local network, never mainnet.
+    #[arg(long, env = "TOON_BLOB_IC_URL")]
+    pub ic_url: Option<String>,
+
+    /// The path of the PEM file holding the identity the canister permits, for the canister
+    /// backing. The key is always a file the operator mounts, never a value in the environment.
+    #[arg(long, env = "TOON_BLOB_IC_IDENTITY_FILE")]
+    pub ic_identity_file: Option<PathBuf>,
+
+    /// How long a paid write may wait for the canister to confirm it, in milliseconds. It must
+    /// stay well inside the connector's packet deadline: past it the request is refused with `R00`
+    /// and nothing is recorded.
+    #[arg(long, env = "TOON_BLOB_CANISTER_WRITE_DEADLINE_MS",
+          default_value_t = DEFAULT_CANISTER_WRITE_DEADLINE_MS,
+          value_parser = clap::value_parser!(u64).range(1..))]
+    pub canister_write_deadline_ms: u64,
 }
 
 impl Config {
@@ -126,6 +175,32 @@ impl Config {
             origins.insert(origin);
         }
         Ok(origins)
+    }
+
+    /// The canister backing's settings, or `None` on the disk backing.
+    ///
+    /// # Errors
+    /// Names the first setting the canister backing needs that is missing.
+    pub fn canister(&self) -> Result<Option<CanisterSettings>, String> {
+        if self.backing == BackingKind::Disk {
+            return Ok(None);
+        }
+        let missing = |name: &str| format!("{name} is needed with TOON_BLOB_BACKING=canister");
+        Ok(Some(CanisterSettings {
+            canister_id: self
+                .canister_id
+                .clone()
+                .ok_or_else(|| missing("TOON_BLOB_CANISTER_ID"))?,
+            ic_url: self
+                .ic_url
+                .clone()
+                .ok_or_else(|| missing("TOON_BLOB_IC_URL"))?,
+            identity_file: self
+                .ic_identity_file
+                .clone()
+                .ok_or_else(|| missing("TOON_BLOB_IC_IDENTITY_FILE"))?,
+            write_deadline: std::time::Duration::from_millis(self.canister_write_deadline_ms),
+        }))
     }
 
     /// This server's lowercase domain name, from the public URL: no scheme, port or path.

@@ -3,6 +3,9 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use http_body_util::LengthLimitError;
 
+/// How long a reader is told to wait before trying an unavailable blob again, in seconds.
+const RETRY_AFTER_SECS: &str = "5";
+
 /// A refusal, rendered with BUD-01's `X-Reason` header and the same text as the body.
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -38,6 +41,10 @@ pub enum ApiError {
     NotAnImage,
     #[error("R00: optimizing the image would not finish before the packet deadline")]
     TooSlow,
+    #[error("R00: keeping the blob would not be confirmed before the packet deadline")]
+    NotKeptInTime,
+    #[error("the blob cannot be read right now: try again shortly")]
+    Unavailable,
     #[error("range not satisfiable")]
     RangeNotSatisfiable(u64),
     #[error("internal error")]
@@ -62,7 +69,8 @@ impl ApiError {
             Self::LengthRequired => StatusCode::LENGTH_REQUIRED,
             Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UnsupportedType(_) | Self::NotAnImage => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Self::TooSlow => StatusCode::GATEWAY_TIMEOUT,
+            Self::TooSlow | Self::NotKeptInTime => StatusCode::GATEWAY_TIMEOUT,
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
             Self::RangeNotSatisfiable(_) => StatusCode::RANGE_NOT_SATISFIABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -79,6 +87,12 @@ impl IntoResponse for ApiError {
         let mut response = (self.status(), message.clone()).into_response();
         if let Ok(value) = HeaderValue::from_str(&message) {
             response.headers_mut().insert("x-reason", value);
+        }
+        if let Self::Unavailable = self {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                HeaderValue::from_static(RETRY_AFTER_SECS),
+            );
         }
         if let Self::RangeNotSatisfiable(size) = self
             && let Ok(value) = HeaderValue::from_str(&format!("bytes */{size}"))

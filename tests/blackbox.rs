@@ -344,6 +344,7 @@ fn a_put_to_a_paid_path_on_the_public_port_is_403_and_says_uploads_go_through_to
     assert_eq!(status(&app.read(&sha256_hex(&body)).send().unwrap()), 404);
 }
 
+// Canister backing (#38): runs there too; #38 adds the checks on what the canister keeps.
 #[test]
 fn uploading_again_extends_the_same_owners_holding() {
     let app = App::start();
@@ -366,6 +367,7 @@ fn uploading_again_extends_the_same_owners_holding() {
     assert_eq!(sunset_secs(&read), second);
 }
 
+// Canister backing (#38): runs there too; #38 adds the checks on what the canister keeps.
 #[test]
 fn two_owners_uploading_the_same_bytes_keep_one_blob() {
     let app = App::start();
@@ -544,6 +546,7 @@ fn listed(app: &App, pubkey: &str) -> Vec<serde_json::Value> {
     response.json().unwrap()
 }
 
+// Canister backing (#38): runs there too; #38 adds the checks on what the canister keeps.
 #[test]
 fn an_owners_delete_ends_their_holding_and_the_blob_is_404() {
     let app = App::start();
@@ -561,6 +564,7 @@ fn an_owners_delete_ends_their_holding_and_the_blob_is_404() {
     assert_eq!(status(&again), 404);
 }
 
+// Canister backing (#38): runs there too; #38 adds the checks on what the canister keeps.
 #[test]
 fn a_delete_by_a_non_owner_or_without_a_valid_authorization_changes_nothing() {
     let app = App::start();
@@ -584,6 +588,7 @@ fn a_delete_by_a_non_owner_or_without_a_valid_authorization_changes_nothing() {
     assert_eq!(listed(&app, &owner.pubkey()).len(), 1);
 }
 
+// Canister backing (#38): runs there too; #38 adds the checks on what the canister keeps.
 #[test]
 fn list_returns_exactly_the_pubkeys_live_blobs_and_drops_deleted_ones() {
     let app = App::start();
@@ -612,6 +617,7 @@ fn list_returns_exactly_the_pubkeys_live_blobs_and_drops_deleted_ones() {
     assert!(listed(&app, &Signer::random().pubkey()).is_empty());
 }
 
+// Canister backing (#38): runs there too; #38 adds the checks on what the canister keeps.
 #[test]
 fn list_pages_with_cursor_and_limit_and_refuses_malformed_ones() {
     let app = App::start();
@@ -635,6 +641,7 @@ fn list_pages_with_cursor_and_limit_and_refuses_malformed_ones() {
     }
 }
 
+// Canister backing (#38): runs there too; #38 adds the checks on what the canister keeps.
 #[test]
 fn a_delete_of_a_blob_no_one_holds_is_404() {
     let app = App::start();
@@ -647,6 +654,7 @@ fn a_delete_of_a_blob_no_one_holds_is_404() {
     assert_eq!(status(&response), 404);
 }
 
+// Canister backing (#38): runs there too; #38 adds the checks on what the canister keeps.
 #[test]
 fn a_listed_blob_is_404_and_gone_from_every_owners_list_after_a_restart() {
     let app = App::start_with(&OPEN_CAP);

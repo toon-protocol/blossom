@@ -1,0 +1,193 @@
+//! Black-box tests that only mean something on the canister backing: run with
+//! `BLOSSOM_TEST_BACKING=canister` (see `tests/common/canister.rs`). On the disk backing each test
+//! returns at once. The shared suite, `tests/blackbox.rs`, runs on both backings.
+
+mod common;
+
+use std::fmt::Write as _;
+
+use common::{App, OPEN_CAP, Signer, canister_mode, random_blob, sha256_hex, status};
+use reqwest::blocking::Response;
+
+/// An app on the canister backing with an open storage cap and `extra` settings, or `None` when
+/// the suite runs on disk.
+fn canister_app(extra: &[&str]) -> Option<App> {
+    if !canister_mode() {
+        eprintln!("canister backing only: set BLOSSOM_TEST_BACKING=canister");
+        return None;
+    }
+    let mut settings = OPEN_CAP.to_vec();
+    settings.extend_from_slice(extra);
+    Some(App::start_with(&settings))
+}
+
+fn upload(app: &App, signer: &Signer, body: &[u8]) -> Response {
+    app.upload(body)
+        .header("authorization", signer.upload_authorization(body))
+        .header("content-type", "application/octet-stream")
+        .send()
+        .unwrap()
+}
+
+/// Every file under `dir`, read whole.
+fn files_under(dir: &std::path::Path) -> Vec<Vec<u8>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_under(&path));
+        } else {
+            found.push(std::fs::read(&path).unwrap_or_default());
+        }
+    }
+    found
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// No header or body of `response` names the canister or the network it is on.
+fn names_no_canister(app: &App, response: Response) {
+    let canister = app.canister().unwrap();
+    let mut text = String::new();
+    for (name, value) in response.headers() {
+        let _ = writeln!(
+            text,
+            "{name}: {}",
+            String::from_utf8_lossy(value.as_bytes())
+        );
+    }
+    text.push_str(&String::from_utf8_lossy(&response.bytes().unwrap()));
+    let text = text.to_lowercase();
+    for word in [
+        "canister",
+        "internet computer",
+        "cycles",
+        "replica",
+        "pocket",
+        &canister.id.to_text(),
+        &canister.url.to_lowercase(),
+    ] {
+        assert!(!text.contains(word), "a response names {word:?}: {text}");
+    }
+}
+
+#[test]
+fn an_uploaded_blob_is_read_back_and_its_bytes_are_not_on_the_servers_disk() {
+    let Some(app) = canister_app(&[]) else { return };
+    let body = random_blob(4096);
+    assert_eq!(status(&upload(&app, &Signer::random(), &body)), 201);
+    let read = app.read(&sha256_hex(&body)).send().unwrap();
+    assert_eq!(status(&read), 200);
+    assert_eq!(read.bytes().unwrap().as_ref(), body.as_slice());
+    let marker = &body[..64];
+    assert!(
+        files_under(app.storage())
+            .iter()
+            .all(|file| !contains(file, marker)),
+        "the blob's bytes are on the server's disk"
+    );
+}
+
+#[test]
+fn a_write_the_canister_does_not_confirm_in_time_is_refused_with_r00_and_nothing_is_recorded() {
+    let Some(app) = canister_app(&["--canister-write-deadline-ms", "1"]) else {
+        return;
+    };
+    let body = random_blob(1000);
+    let response = upload(&app, &Signer::random(), &body);
+    assert_eq!(status(&response), 504);
+    assert!(
+        response
+            .headers()
+            .get("x-reason")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("R00")
+    );
+    names_no_canister(&app, response);
+    let app = app.restart_with(&OPEN_CAP);
+    assert_eq!(status(&app.read(&sha256_hex(&body)).send().unwrap()), 404);
+}
+
+#[test]
+fn with_the_canister_stopped_a_live_blob_is_503_with_retry_after_and_an_unknown_one_404() {
+    let Some(app) = canister_app(&[]) else { return };
+    let body = random_blob(1000);
+    assert_eq!(status(&upload(&app, &Signer::random(), &body)), 201);
+    app.canister().unwrap().stop();
+
+    let read = app.read(&sha256_hex(&body)).send().unwrap();
+    assert_eq!(status(&read), 503);
+    assert!(read.headers().contains_key("retry-after"));
+    names_no_canister(&app, read);
+    // No live holding: answered from the database, without calling the canister.
+    let unknown = app.read(&sha256_hex(&random_blob(10))).send().unwrap();
+    assert_eq!(status(&unknown), 404);
+
+    app.canister().unwrap().resume();
+    assert_eq!(status(&app.read(&sha256_hex(&body)).send().unwrap()), 200);
+}
+
+#[test]
+fn with_the_canister_stopped_an_upload_is_refused_and_nothing_is_recorded() {
+    let Some(app) = canister_app(&[]) else { return };
+    app.canister().unwrap().stop();
+    let body = random_blob(1000);
+    let response = upload(&app, &Signer::random(), &body);
+    assert_eq!(status(&response), 504);
+    names_no_canister(&app, response);
+    app.canister().unwrap().resume();
+    assert_eq!(status(&app.read(&sha256_hex(&body)).send().unwrap()), 404);
+}
+
+#[test]
+fn no_answer_to_an_upload_or_a_read_names_the_canister() {
+    let Some(app) = canister_app(&[]) else { return };
+    let body = random_blob(1000);
+    let hash = sha256_hex(&body);
+    names_no_canister(&app, upload(&app, &Signer::random(), &body));
+    names_no_canister(&app, app.read(&hash).send().unwrap());
+    names_no_canister(
+        &app,
+        app.read(&hash).header("range", "bytes=0-9").send().unwrap(),
+    );
+    names_no_canister(
+        &app,
+        app.preflight(body.len(), "application/octet-stream", Some(&hash))
+            .send()
+            .unwrap(),
+    );
+}
+
+/// Prints how long paid writes and reads take end to end on the canister backing, for choosing
+/// the write deadline: `cargo test --test canister_backing measure -- --ignored --nocapture`.
+/// A local `PocketIC` finalizes faster than mainnet, where an update takes about 2 s.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn measure_paid_write_latency() {
+    let Some(app) = canister_app(&[]) else { return };
+    let signer = Signer::random();
+    for size in [1_000, 100_000, 1_000_000, 1_992_294] {
+        let mut writes = Vec::new();
+        let mut reads = Vec::new();
+        for _ in 0..5 {
+            let body = random_blob(size);
+            let started = std::time::Instant::now();
+            assert_eq!(status(&upload(&app, &signer, &body)), 201);
+            writes.push(started.elapsed().as_millis());
+            let started = std::time::Instant::now();
+            let read = app.read(&sha256_hex(&body)).send().unwrap();
+            assert_eq!(read.bytes().unwrap().len(), size);
+            reads.push(started.elapsed().as_millis());
+        }
+        writes.sort_unstable();
+        reads.sort_unstable();
+        println!(
+            "{size} bytes: write ms min {} median {} max {}; read ms min {} median {} max {}",
+            writes[0], writes[2], writes[4], reads[0], reads[2], reads[4]
+        );
+    }
+}

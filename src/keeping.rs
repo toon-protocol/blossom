@@ -142,13 +142,23 @@ impl<B: Backing> Keeping<B> {
                 self.retention_secs,
             )
             .map_err(ApiError::internal)?;
-        if planned.created {
+        let kept = if planned.created {
             self.backing.keep(hash, bytes, &planned.record)
         } else {
-            // The bytes are already kept: only the holding changes.
-            self.backing.set_record(hash, &planned.record)
-        }
-        .map_err(ApiError::internal)?;
+            // The bytes are already kept: only the holding changes, unless the backing lost them.
+            match self.backing.set_record(hash, &planned.record) {
+                Err(BackingError::NotFound(_)) => self.backing.keep(hash, bytes, &planned.record),
+                other => other,
+            }
+        };
+        kept.map_err(|e| match e {
+            // Nothing is recorded, so the payer is not charged for a blob that may not be kept.
+            BackingError::Unavailable(detail) => {
+                eprintln!("a paid write was not confirmed in time: {detail}");
+                ApiError::NotKeptInTime
+            }
+            e => ApiError::internal(e),
+        })?;
         self.holdings.record_plan(hash, &planned, now).map_err(|e| {
             // Bytes no holding is on would never be swept, so a new blob's bytes go too.
             if planned.created
@@ -169,7 +179,7 @@ impl<B: Backing> Keeping<B> {
         let _writing = self.writing();
         self.backing
             .end_holding(hash, owner)
-            .map_err(ApiError::internal)?;
+            .map_err(unavailable_or_internal)?;
         if !self
             .holdings
             .end_holding(hash, owner, now)
@@ -245,7 +255,9 @@ impl<B: Backing> Keeping<B> {
     /// A blob read: the blob's facts and bytes, if any holding on it is live at `now`.
     ///
     /// # Errors
-    /// [`ApiError::NotFound`] for a blob no live holding is on, or whose bytes are gone.
+    /// [`ApiError::NotFound`] for a blob no live holding is on (the backing is not asked), or
+    /// whose bytes are gone; [`ApiError::Unavailable`] when the backing does not answer in time;
+    /// [`ApiError::BadGateway`] when the bytes it gives do not hash to the name.
     pub fn read(&self, hash: &BlobHash, now: u64) -> Result<(BlobInfo, Vec<u8>), ApiError> {
         let info = self
             .holdings
@@ -254,8 +266,18 @@ impl<B: Backing> Keeping<B> {
             .ok_or(ApiError::NotFound)?;
         let bytes = self.backing.fetch(hash).map_err(|e| match e {
             BackingError::NotFound(_) => ApiError::NotFound,
-            BackingError::Failed(e) => ApiError::internal(e),
+            e => unavailable_or_internal(e),
         })?;
+        // A backing may answer from one copy that nobody checked: serve only the named bytes.
+        if BlobHash::of(&bytes) != *hash {
+            eprintln!(
+                "the backing gave bytes for {hash} that hash to {}",
+                BlobHash::of(&bytes)
+            );
+            return Err(ApiError::BadGateway(
+                "the blob could not be read intact".into(),
+            ));
+        }
         Ok((info, bytes))
     }
 
@@ -283,6 +305,16 @@ impl<B: Backing> Keeping<B> {
         self.holdings
             .keep_report(report, now)
             .map_err(ApiError::internal)
+    }
+}
+
+fn unavailable_or_internal(e: BackingError) -> ApiError {
+    match e {
+        BackingError::Unavailable(detail) => {
+            eprintln!("the backing is unavailable: {detail}");
+            ApiError::Unavailable
+        }
+        e => ApiError::internal(e),
     }
 }
 
@@ -440,6 +472,18 @@ mod tests {
         std::fs::write(keeping.backing.path(&hash), b"orphan").unwrap();
         keeping.take_down(1000).unwrap();
         assert!(!on_disk(&keeping, b"orphan"));
+    }
+
+    #[test]
+    fn bytes_that_do_not_hash_to_the_name_are_never_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = open(dir.path(), 1000, &[]);
+        keep(&keeping, OWNER, b"hello", 1000).unwrap();
+        std::fs::write(keeping.backing.path(&BlobHash::of(b"hello")), b"jello").unwrap();
+        assert!(matches!(
+            keeping.read(&BlobHash::of(b"hello"), 1001),
+            Err(ApiError::BadGateway(_))
+        ));
     }
 
     #[test]

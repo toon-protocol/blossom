@@ -691,6 +691,36 @@ fn a_malformed_blocked_blobs_entry_stops_the_app_starting() {
 }
 
 #[test]
+fn the_disk_backing_starts_with_no_canister_setting_and_a_limit_over_one_canister_call() {
+    // `App::launch` never adds canister settings, so this is the disk backing in either mode.
+    let storage = tempfile::tempdir().unwrap();
+    let mut launch = App::launch(
+        storage.path(),
+        &[
+            "--backing",
+            "disk",
+            "--max-blob-bytes",
+            "3000000",
+            "--mirror-max-bytes",
+            "3000000",
+        ],
+    );
+    let mut child = launch.stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut first = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+        &mut first,
+    )
+    .unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        first.contains("listening"),
+        "the app did not start: {first:?}"
+    );
+}
+
+#[test]
 fn the_takedown_list_is_logged_at_startup() {
     let hash = sha256_hex(b"listed");
     let storage = tempfile::tempdir().unwrap();

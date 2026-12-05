@@ -5,8 +5,11 @@
 mod common;
 
 use std::fmt::Write as _;
+use std::io::Read as _;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
-use common::{App, OPEN_CAP, Signer, canister_mode, random_blob, sha256_hex, status};
+use common::{App, Canister, OPEN_CAP, Signer, canister_mode, random_blob, sha256_hex, status};
 use reqwest::blocking::Response;
 
 /// An app on the canister backing with an open storage cap and `extra` settings, or `None` when
@@ -160,6 +163,168 @@ fn no_answer_to_an_upload_or_a_read_names_the_canister() {
             .send()
             .unwrap(),
     );
+}
+
+/// The canister's settings with `flag` and its value left out, and `extra` added.
+fn settings_without(canister: &Canister, flag: &str, extra: &[String]) -> Vec<String> {
+    let all = canister.settings();
+    let mut kept: Vec<String> = all
+        .chunks(2)
+        .filter(|pair| pair[0] != flag)
+        .flatten()
+        .cloned()
+        .collect();
+    kept.extend_from_slice(extra);
+    kept
+}
+
+/// Starts the app with `settings` and returns what it wrote to stderr as it refused to start.
+/// Panics if it starts, or has not stopped within a minute.
+fn refused_startup(settings: &[String]) -> String {
+    let storage = tempfile::tempdir().unwrap();
+    let settings: Vec<&str> = settings.iter().map(String::as_str).collect();
+    let mut launch = App::launch(storage.path(), &settings);
+    let mut child = launch
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The app prints nothing on stdout until it is listening.
+    let mut stdout = child.stdout.take().unwrap();
+    let (said, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut first = [0u8; 1];
+        let _ = said.send(stdout.read(&mut first).unwrap_or(0) > 0);
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        let listening = heard.try_recv().unwrap_or(false);
+        if listening || started.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the app started, or neither started nor refused within a minute");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(!status.success(), "the app exited cleanly: {stderr}");
+    stderr
+}
+
+#[test]
+fn each_missing_canister_setting_stops_startup_naming_it() {
+    if !canister_mode() {
+        return;
+    }
+    let canister = Canister::start();
+    for (flag, variable) in [
+        ("--canister-id", "TOON_BLOB_CANISTER_ID"),
+        ("--ic-url", "TOON_BLOB_IC_URL"),
+        ("--ic-identity-file", "TOON_BLOB_IC_IDENTITY_FILE"),
+    ] {
+        let stderr = refused_startup(&settings_without(&canister, flag, &[]));
+        assert!(stderr.contains(variable), "{flag} left out: {stderr}");
+    }
+}
+
+#[test]
+fn a_missing_or_unreadable_identity_key_file_stops_startup_naming_the_setting() {
+    if !canister_mode() {
+        return;
+    }
+    let canister = Canister::start();
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_key = dir.path().join("not-a-key.pem");
+    std::fs::write(&not_a_key, "not a key").unwrap();
+    for file in [dir.path().join("absent.pem"), not_a_key] {
+        let extra = ["--ic-identity-file".to_owned(), file.display().to_string()];
+        let stderr = refused_startup(&settings_without(&canister, "--ic-identity-file", &extra));
+        assert!(
+            stderr.contains("TOON_BLOB_IC_IDENTITY_FILE")
+                && stderr.contains(&*file.to_string_lossy()),
+            "{}: {stderr}",
+            file.display()
+        );
+    }
+}
+
+#[test]
+fn a_canister_that_cannot_be_reached_stops_startup() {
+    if !canister_mode() {
+        return;
+    }
+    let canister = Canister::start();
+    // Nothing listens on port 1.
+    let extra = ["--ic-url".to_owned(), "http://127.0.0.1:1".to_owned()];
+    let stderr = refused_startup(&settings_without(&canister, "--ic-url", &extra));
+    assert!(stderr.contains("cannot be reached"), "{stderr}");
+}
+
+#[test]
+fn an_identity_the_canister_does_not_permit_stops_startup() {
+    if !canister_mode() {
+        return;
+    }
+    let canister = Canister::start();
+    let dir = tempfile::tempdir().unwrap();
+    let (stranger, principal) = common::canister::fresh_identity(dir.path());
+    let extra = [
+        "--ic-identity-file".to_owned(),
+        stranger.display().to_string(),
+    ];
+    let stderr = refused_startup(&settings_without(&canister, "--ic-identity-file", &extra));
+    assert!(
+        stderr.contains("permitted") && stderr.contains(&principal.to_text()),
+        "{stderr}"
+    );
+}
+
+/// The largest blob one canister call carries: 2 MiB a call, less 64 KiB for the holding record
+/// and 4 KiB for the rest of the message.
+const ONE_CALL_CEILING: u64 = 2 * 1024 * 1024 - 64 * 1024 - 4 * 1024;
+
+#[test]
+fn a_size_limit_over_one_canister_call_stops_startup_naming_the_limit_and_the_ceiling() {
+    if !canister_mode() {
+        return;
+    }
+    let canister = Canister::start();
+    let over = (ONE_CALL_CEILING + 1).to_string();
+    for (flag, variable) in [
+        ("--max-blob-bytes", "TOON_BLOB_MAX_BLOB_BYTES"),
+        ("--mirror-max-bytes", "TOON_MIRROR_MAX_BYTES"),
+    ] {
+        let extra = [flag.to_owned(), over.clone()];
+        let stderr = refused_startup(&settings_without(&canister, flag, &extra));
+        assert!(
+            stderr.contains(variable)
+                && stderr.contains(&over)
+                && stderr.contains(&ONE_CALL_CEILING.to_string()),
+            "{flag}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_blob_at_the_one_call_ceiling_is_kept_and_read_back() {
+    let ceiling = ONE_CALL_CEILING.to_string();
+    let Some(app) = canister_app(&["--max-blob-bytes", &ceiling, "--mirror-max-bytes", &ceiling])
+    else {
+        return;
+    };
+    let body = random_blob(usize::try_from(ONE_CALL_CEILING).unwrap());
+    assert_eq!(status(&upload(&app, &Signer::random(), &body)), 201);
+    let read = app.read(&sha256_hex(&body)).send().unwrap();
+    assert_eq!(read.bytes().unwrap().as_ref(), body.as_slice());
 }
 
 /// Prints how long paid writes and reads take end to end on the canister backing, for choosing

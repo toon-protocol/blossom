@@ -6,7 +6,7 @@
 //! crate would fetch an unpinned server itself, so the harness refuses) and the canister's wasm,
 //! from `BLOB_CANISTER_WASM` or else where `canister/` builds it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use candid::{Principal, encode_one};
 use ic_agent::Identity;
@@ -48,13 +48,7 @@ impl Canister {
             "canister mode runs against the binary, not an image"
         );
         let keys = tempfile::tempdir().unwrap();
-        let identity_file = keys.path().join("identity.pem");
-        let pem = PrivateKey::generate().serialize_pkcs8_pem(PrivateKeyFormat::Pkcs8v2);
-        std::fs::write(&identity_file, &pem).unwrap();
-        let permitted = BasicIdentity::from_pem(pem.as_bytes())
-            .unwrap()
-            .sender()
-            .unwrap();
+        let (identity_file, permitted) = fresh_identity(keys.path());
 
         let mut pic = PocketIcBuilder::new()
             .with_nns_subnet()
@@ -102,6 +96,18 @@ impl Canister {
             .start_canister(self.id, Some(self.controller))
             .unwrap();
     }
+}
+
+/// A fresh Ed25519 identity written as a PEM file in `dir`, and its principal.
+pub fn fresh_identity(dir: &Path) -> (PathBuf, Principal) {
+    let file = dir.join("identity.pem");
+    let pem = PrivateKey::generate().serialize_pkcs8_pem(PrivateKeyFormat::Pkcs8v2);
+    std::fs::write(&file, &pem).unwrap();
+    let principal = BasicIdentity::from_pem(pem.as_bytes())
+        .unwrap()
+        .sender()
+        .unwrap();
+    (file, principal)
 }
 
 fn wasm() -> Vec<u8> {

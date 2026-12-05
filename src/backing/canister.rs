@@ -243,6 +243,49 @@ impl CanisterClient {
         }
     }
 
+    /// Asks the canister for its status as the blob app's identity, at startup: proves the canister
+    /// can be reached and that it permits this identity, before any payment is taken.
+    ///
+    /// # Errors
+    /// Says whether the canister refused this identity or could not be reached.
+    pub async fn check(&self) -> Result<CanisterStatus, String> {
+        let caller = self.caller()?;
+        let call = self
+            .agent
+            .query(&self.canister, "status")
+            .with_arg(encode_args(()).map_err(|e| e.to_string())?)
+            .call();
+        let reply = match tokio::time::timeout(SLOW_DEADLINE, call).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(
+                ic_agent::AgentError::CertifiedReject { reject, .. }
+                | ic_agent::AgentError::UncertifiedReject { reject, .. },
+            )) => {
+                return Err(format!(
+                    "the canister {} refused {caller}, the identity in TOON_BLOB_IC_IDENTITY_FILE: \
+                     {}. It must be the canister's permitted caller (a controller sets it with \
+                     set_permitted)",
+                    self.canister, reject.reject_message
+                ));
+            }
+            Ok(Err(e)) => {
+                return Err(format!(
+                    "the canister {} cannot be reached: {e}",
+                    self.canister
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "the canister {} cannot be reached: no answer within {} s",
+                    self.canister,
+                    SLOW_DEADLINE.as_secs()
+                ));
+            }
+        };
+        decode_one(&reply)
+            .map_err(|e| format!("the canister {} answered oddly: {e}", self.canister))
+    }
+
     /// The canister's cycles balance and what it holds.
     ///
     /// # Errors
@@ -263,12 +306,15 @@ pub struct CanisterBacking {
 }
 
 impl CanisterBacking {
-    /// Connects to the canister in `settings`. Call it off the runtime's worker threads.
+    /// Connects to the canister in `settings` and checks it answers this identity. Call it off the
+    /// runtime's worker threads.
     ///
     /// # Errors
-    /// Names the setting that is wrong, or says the network cannot be reached.
+    /// Names the setting that is wrong, or says the canister cannot be reached or refuses this
+    /// identity.
     pub fn connect(settings: &CanisterSettings, runtime: Handle) -> Result<Self, String> {
         let client = runtime.block_on(CanisterClient::connect(settings))?;
+        runtime.block_on(client.check())?;
         Ok(Self { client, runtime })
     }
 

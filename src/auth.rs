@@ -127,6 +127,27 @@ impl Authorization {
     }
 }
 
+/// Verifies the `Authorization` header in `headers` for the action `verb`: the one place a route
+/// reads it.
+///
+/// # Errors
+/// As [`Authorization::verify_for`].
+pub(crate) fn authorize(
+    headers: &axum::http::HeaderMap,
+    now: u64,
+    domain: &str,
+    verb: &str,
+) -> Result<Authorization, ApiError> {
+    Authorization::verify_for(
+        headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+        now,
+        domain,
+        verb,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

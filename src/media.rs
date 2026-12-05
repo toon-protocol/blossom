@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{Request, State};
-use axum::http::header;
 use axum::response::Response;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
@@ -17,11 +16,10 @@ use image::codecs::webp::WebPEncoder;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
 use crate::acceptance::Candidate;
-use crate::auth::Authorization;
 use crate::error::{ApiError, read_body};
 use crate::hash::BlobHash;
-use crate::payment::Payment;
-use crate::state::{SharedState, now};
+use crate::paid_write::{Mismatch, Opened};
+use crate::state::SharedState;
 
 /// JPEG output quality.
 const JPEG_QUALITY: u8 = 85;
@@ -107,35 +105,13 @@ pub async fn media(
     request: Request,
 ) -> Result<Response, ApiError> {
     let (parts, body) = request.into_parts();
-    let at = now();
-
-    let payment = Payment::from_headers(&parts.headers)?;
-    let authorization = Authorization::verify_for(
-        parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()),
-        at,
-        &state.config.domain(),
-        "media",
-    )?;
-    let claimed = crate::headers::claimed_hash(&parts.headers)?;
-    if let Some(claimed) = &claimed
-        && !authorization.covers(claimed)
-    {
-        return Err(ApiError::BadRequest(
-            "X-SHA-256 does not match the authorization's x tag".into(),
-        ));
-    }
+    let opened = Opened::open(&state, &parts.headers, "media")?.with_claim(&parts.headers)?;
+    let at = opened.at();
 
     let read_limit = usize::try_from(state.config.max_blob_bytes).unwrap_or(usize::MAX);
     let input = read_body(body, read_limit).await?;
     let input_hash = BlobHash::of(&input);
-    if !authorization.covers(&input_hash) || claimed.is_some_and(|c| c != input_hash) {
-        return Err(ApiError::BadRequest(
-            "the body's sha256 does not match the authorization's x tag or X-SHA-256".into(),
-        ));
-    }
+    opened.match_hash(&input_hash, Mismatch::BadRequest)?;
     let format = Format::sniff(&input)?;
 
     // Refuse what the acceptance check would refuse before spending any work on the image.
@@ -158,13 +134,11 @@ pub async fn media(
         .map_err(|_| ApiError::TooSlow)?
         .map_err(ApiError::internal)??;
 
-    let hash = BlobHash::of(&optimized.bytes);
-    let blob = crate::keeping::PaidBlob {
-        hash,
-        bytes: Bytes::from(optimized.bytes),
-        content_type: optimized.content_type.to_owned(),
-        owner: authorization.owner().to_owned(),
-        payment,
-    };
-    crate::upload::accept_and_hold(&state, blob, at).await
+    opened
+        .accept(
+            &state,
+            Bytes::from(optimized.bytes),
+            optimized.content_type.to_owned(),
+        )
+        .await
 }

@@ -17,11 +17,10 @@ use axum::response::Response;
 use reqwest::Url;
 use serde::Deserialize;
 
-use crate::auth::Authorization;
 use crate::error::{ApiError, read_body};
 use crate::hash::BlobHash;
-use crate::payment::Payment;
-use crate::state::{AppState, SharedState, now};
+use crate::paid_write::{Mismatch, Opened};
+use crate::state::{AppState, SharedState};
 
 const MAX_REDIRECTS: usize = 5;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,37 +37,15 @@ pub(crate) async fn mirror(
     request: Request,
 ) -> Result<Response, ApiError> {
     let (parts, body) = request.into_parts();
-    let at = now();
-
-    let payment = Payment::from_headers(&parts.headers)?;
-    let authorization = Authorization::verify(
-        parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()),
-        at,
-        &state.config.domain(),
-    )?;
+    let opened = Opened::open(&state, &parts.headers, "upload")?;
     let body = read_body(body, REQUEST_LIMIT).await?;
     let MirrorRequest { url } = serde_json::from_slice(&body)
         .map_err(|_| ApiError::BadRequest("the body must be JSON with a `url`".into()))?;
     let url = Url::parse(&url).map_err(|_| ApiError::BadRequest("`url` is not a URL".into()))?;
 
     let (bytes, content_type) = fetch(&state, url).await?;
-    let hash = BlobHash::of(&bytes);
-    if !authorization.covers(&hash) {
-        return Err(ApiError::Conflict(
-            "the fetched bytes do not hash to the authorization's x tag".into(),
-        ));
-    }
-    let blob = crate::keeping::PaidBlob {
-        hash,
-        bytes,
-        content_type,
-        owner: authorization.owner().to_owned(),
-        payment,
-    };
-    crate::upload::accept_and_hold(&state, blob, at).await
+    opened.match_hash(&BlobHash::of(&bytes), Mismatch::Conflict)?;
+    opened.accept(&state, bytes, content_type).await
 }
 
 /// Fetches `url`, following redirects by hand so each hop meets the guard. Returns the bytes and

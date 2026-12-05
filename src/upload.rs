@@ -1,18 +1,14 @@
 //! The write port: `PUT /upload`, `PUT /mirror` and `PUT /media`, reached only through the connector.
 
-use crate::auth::Authorization;
-use crate::descriptor::Descriptor;
 use crate::error::{ApiError, read_body};
 use crate::hash::BlobHash;
-use crate::keeping::{PaidBlob, Recorded};
-use crate::payment::Payment;
-use crate::state::{SharedState, now};
-use crate::sunset::{SUNSET, sunset_value};
+use crate::paid_write::{Mismatch, Opened};
+use crate::state::SharedState;
+use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::header;
+use axum::response::Response;
 use axum::routing::put;
-use axum::{Json, Router};
 
 pub fn router(state: SharedState) -> Router {
     Router::new()
@@ -24,77 +20,11 @@ pub fn router(state: SharedState) -> Router {
 
 async fn upload(State(state): State<SharedState>, request: Request) -> Result<Response, ApiError> {
     let (parts, body) = request.into_parts();
-    let at = now();
-
-    let payment = Payment::from_headers(&parts.headers)?;
-    let authorization = Authorization::verify(
-        parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok()),
-        at,
-        &state.config.domain(),
-    )?;
-    let claimed = crate::headers::claimed_hash(&parts.headers)?;
-    if let Some(claimed) = &claimed
-        && !authorization.covers(claimed)
-    {
-        return Err(ApiError::BadRequest(
-            "X-SHA-256 does not match the authorization's x tag".into(),
-        ));
-    }
+    let opened = Opened::open(&state, &parts.headers, "upload")?.with_claim(&parts.headers)?;
 
     let read_limit = usize::try_from(state.config.max_blob_bytes).unwrap_or(usize::MAX);
     let bytes = read_body(body, read_limit).await?;
-    let hash = BlobHash::of(&bytes);
-    if !authorization.covers(&hash) || claimed.is_some_and(|c| c != hash) {
-        return Err(ApiError::BadRequest(
-            "the body's sha256 does not match the authorization's x tag or X-SHA-256".into(),
-        ));
-    }
-
+    opened.match_hash(&BlobHash::of(&bytes), Mismatch::BadRequest)?;
     let content_type = crate::headers::declared_type(&parts.headers, header::CONTENT_TYPE.as_str());
-    let blob = PaidBlob {
-        hash,
-        bytes,
-        content_type,
-        owner: authorization.owner().to_owned(),
-        payment,
-    };
-    accept_and_hold(&state, blob, at).await
-}
-
-/// The part of a paid write every route shares: Keeping accepts the blob (acceptance check, bytes
-/// and holding). Answers with the descriptor and `Sunset`.
-pub(crate) async fn accept_and_hold(
-    state: &SharedState,
-    blob: PaidBlob,
-    at: u64,
-) -> Result<Response, ApiError> {
-    let (size, hash) = (blob.size(), blob.hash.clone());
-    let job_state = state.clone();
-    let recorded = tokio::task::spawn_blocking(move || job_state.keeping.accept(&blob, at))
-        .await
-        .map_err(ApiError::internal)??;
-
-    let Recorded {
-        created,
-        content_type,
-        uploaded,
-        sunset,
-        ..
-    } = recorded;
-    let descriptor = Descriptor::new(
-        state.config.public_url(),
-        &hash,
-        size,
-        content_type,
-        uploaded,
-    );
-    let mut response = Json(descriptor).into_response();
-    if created {
-        *response.status_mut() = StatusCode::CREATED;
-    }
-    response.headers_mut().insert(SUNSET, sunset_value(sunset));
-    Ok(response)
+    opened.accept(&state, bytes, content_type).await
 }

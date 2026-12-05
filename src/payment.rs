@@ -1,5 +1,3 @@
-use axum::http::HeaderMap;
-
 use crate::error::ApiError;
 
 /// The connector's statement of what paid for a request (`X-TOON-Payer` / `-Amount` / `-Chain`).
@@ -34,7 +32,7 @@ impl Payment {
 
     /// A statement made before and kept: read back from a holding record.
     #[must_use]
-    pub fn new(payer: String, amount: u128, chain: String) -> Self {
+    pub(crate) fn new(payer: String, amount: u128, chain: String) -> Self {
         Self {
             payer,
             amount,
@@ -48,24 +46,20 @@ impl Payment {
         Self::new("payer".into(), 1, "evm:31337".into())
     }
 
+    /// A statement from its plain strings, as the connector states them.
+    ///
     /// # Errors
-    /// [`ApiError::PaymentStatement`] when a header is missing, empty or (for the amount) not an
-    /// unsigned integer.
-    pub fn from_headers(headers: &HeaderMap) -> Result<Self, ApiError> {
-        let text = |name: &str| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .ok_or(ApiError::PaymentStatement)
-        };
+    /// [`ApiError::PaymentStatement`] when a part is empty or (for the amount) not an unsigned
+    /// integer.
+    pub fn from_statement(payer: &str, amount: &str, chain: &str) -> Result<Self, ApiError> {
+        let (payer, amount, chain) = (payer.trim(), amount.trim(), chain.trim());
+        if payer.is_empty() || chain.is_empty() {
+            return Err(ApiError::PaymentStatement);
+        }
         Ok(Self {
-            payer: text("x-toon-payer")?.to_owned(),
-            amount: text("x-toon-amount")?
-                .parse()
-                .map_err(|_| ApiError::PaymentStatement)?,
-            chain: text("x-toon-chain")?.to_owned(),
+            payer: payer.to_owned(),
+            amount: amount.parse().map_err(|_| ApiError::PaymentStatement)?,
+            chain: chain.to_owned(),
         })
     }
 }
@@ -74,35 +68,18 @@ impl Payment {
 mod tests {
     use super::*;
 
-    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
-            .collect()
-    }
-
     #[test]
     fn reads_a_full_statement() {
-        let h = headers(&[
-            ("x-toon-payer", "abc"),
-            ("x-toon-amount", "1010"),
-            ("x-toon-chain", "evm:31337"),
-        ]);
-        let payment = Payment::from_headers(&h).unwrap();
+        let payment = Payment::from_statement("abc", "1010", "evm:31337").unwrap();
         assert_eq!(payment.amount, 1010);
         assert_eq!(payment.chain, "evm:31337");
     }
 
     #[test]
     fn refuses_a_partial_or_malformed_statement() {
-        assert!(Payment::from_headers(&HeaderMap::new()).is_err());
-        let h = headers(&[("x-toon-payer", "abc"), ("x-toon-amount", "1010")]);
-        assert!(Payment::from_headers(&h).is_err());
-        let h = headers(&[
-            ("x-toon-payer", "abc"),
-            ("x-toon-amount", "-5"),
-            ("x-toon-chain", "c"),
-        ]);
-        assert!(Payment::from_headers(&h).is_err());
+        assert!(Payment::from_statement("", "1010", "c").is_err());
+        assert!(Payment::from_statement("abc", "1010", " ").is_err());
+        assert!(Payment::from_statement("abc", "-5", "c").is_err());
+        assert!(Payment::from_statement("abc", "", "c").is_err());
     }
 }

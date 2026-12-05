@@ -35,6 +35,12 @@ One owner's paid claim on a blob, with its own expiry. A blob's bytes are kept w
 on it is live.
 _Avoid_: Lease, pin, copy, subscription
 
+**Paid write**:
+What the upload, mirror and media routes share once each has turned its request into bytes, a
+declared type, an owner and a payment: it verifies the payment statement and authorization,
+matches the hash, has Keeping accept the blob, and answers with the descriptor and `Sunset`.
+_Avoid_: Upload pipeline
+
 **Keeping**:
 What the blob app keeps and for how long: the module that owns blob bytes, holdings, takedowns and
 the write lock, and offers accepting a paid blob, ending a holding, takedown, sweep, blob read, list

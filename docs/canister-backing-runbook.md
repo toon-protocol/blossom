@@ -238,26 +238,25 @@ the word `warning:`.
 
 ## Run the blob app on the canister
 
-`deploy/docker-compose.yml` carries the canister settings commented out, marked `canister backing`.
+`deploy/docker-compose.yml` reads the canister settings from `deploy/.env`, marked `canister
+backing`. With `BACKING` unset it keeps blobs on disk.
 
 1. Put the server's key file on the host (above). Create it before `docker compose up`: a bind
    mount of a missing file makes an empty directory instead.
 2. Add to `deploy/.env`:
 
    ```sh
+   BACKING=canister
    CANISTER_ID=<canister id>
    IC_IDENTITY_FILE=/root/ic-identity.pem
    ```
 
-3. Uncomment the `canister backing` lines: the settings under `environment:` and the key file's
-   read-only mount under `volumes:`. `TOON_BLOB_IC_URL` is mainnet's API address,
-   `https://icp-api.io`.
-4. Start it: `docker compose up -d`. To move an existing deployment, follow
+   `IC_URL` defaults to mainnet's API address, `https://icp-api.io`.
+3. Start it: `docker compose up -d`. To move an existing deployment, follow
    [Move a disk deployment over](#move-a-disk-deployment-over) instead.
 
-A host that runs `deploy/auto-apply.sh` refuses to apply while the checkout has local edits, so on
-such a host the switch lands as a commit (with the values in `.env`). Switching the devnet's blob
-app is its own issue.
+`.env` is gitignored, so the switch leaves the checkout clean and a host that runs
+`deploy/auto-apply.sh` keeps applying.
 
 ### When startup is refused
 
@@ -368,9 +367,9 @@ and leaves out blobs in `TOON_BLOCKED_BLOBS`. It needs the same settings as the 
 1. Create, install, fund and set the threshold of the canister (above).
 2. Lower `TOON_BLOB_MAX_BLOB_BYTES` and `TOON_MIRROR_MAX_BYTES` to at most 2,027,520 if they are set
    higher.
-3. Put the key file on the host, add `CANISTER_ID` and `IC_IDENTITY_FILE` to `deploy/.env`, and
-   uncomment the `canister backing` lines (see [Run the blob app on the
-   canister](#run-the-blob-app-on-the-canister)). On a host with auto-apply, stop its timer first:
+3. Put the key file on the host and add `BACKING=canister`, `CANISTER_ID` and `IC_IDENTITY_FILE`
+   to `deploy/.env` (see [Run the blob app on the canister](#run-the-blob-app-on-the-canister)).
+   On a host with auto-apply, stop its timer first, so it doesn't restart the app mid-copy:
    `systemctl stop toon-auto-apply-blossom.timer`.
 4. Stop the blob app, so no upload arrives after the copy has read the database:
 
@@ -392,9 +391,9 @@ and leaves out blobs in `TOON_BLOCKED_BLOBS`. It needs the same settings as the 
 7. Start the blob app on the canister, on the same volume: `docker compose up -d`. Check the
    startup lines (`keeping blobs in canister ...`, `canister status: ...`) and read back a blob you
    know.
-8. Start the auto-apply timer again, once the edit is committed.
+8. Start the auto-apply timer again.
 
 The blob files stay on the volume under `/data/blobs`. Delete them by hand once you are satisfied;
-the command never does. Until the first new upload you can go back by commenting the lines again:
+the command never does. Until the first new upload you can go back by removing `BACKING=canister` from `.env`:
 disk still holds everything. After that, going back loses the new blobs: nothing copies from the
 canister back to disk.

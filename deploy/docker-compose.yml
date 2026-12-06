@@ -9,6 +9,9 @@
 #   DOMAIN=blobs.example.com STORAGE_CAP_BYTES=50000000000 docker compose up -d
 # The blob app keeps uploads off until it has a total storage cap, so it asks for one.
 #
+# The image is `:release` unless BLOSSOM_IMAGE_TAG names another tag (deploy/auto-apply.sh sets it
+# to `sha-<commit>`, the image built for the commit it applies).
+#
 # Blobs are kept on the blob_data volume (the disk backing). To keep them in a blob canister
 # instead (the canister backing), follow docs/canister-backing-runbook.md: it uncomments the
 # lines marked `canister backing` below and sets CANISTER_ID and IC_IDENTITY_FILE in .env.
@@ -17,7 +20,7 @@ name: blossom
 
 services:
   blossom:
-    image: ghcr.io/toon-protocol/blossom:release
+    image: ghcr.io/toon-protocol/blossom:${BLOSSOM_IMAGE_TAG:-release}
     environment:
       TOON_BLOB_PUBLIC_URL: https://${DOMAIN:?set DOMAIN to the public host}
       TOON_BLOB_STORAGE_CAP_BYTES: ${STORAGE_CAP_BYTES:?set STORAGE_CAP_BYTES to the total bytes of blobs to keep}

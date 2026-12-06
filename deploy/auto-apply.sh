@@ -10,6 +10,10 @@
 #   * only a fast-forward is applied, never a merge or a reset;
 #   * after `up -d` the blob app must be running and accepting connections on its public port,
 #     or this exits non-zero so `systemctl status` and the journal show it;
+#   * it runs the image CI built for the commit it applies (`:sha-<commit>`), never `:release`,
+#     which may still be an older commit's: a merge lands here before CI has published its image.
+#     While the registry says that tag is not published yet, the run exits 0 without writing
+#     deploy/.applied, so the next run tries again; any other registry failure exits non-zero;
 #   * a failed apply is retried on every run until it succeeds (deploy/.applied names the last
 #     commit that did).
 #
@@ -58,8 +62,23 @@ cd "$DEPLOY_DIR"
 set -a; . ./.env; set +a
 COMPOSE=(-f docker-compose.yml)
 
+# Pinned after .env is read, so nothing there can name another image. The tag is $REMOTE, the
+# commit being applied and the one written to deploy/.applied.
+IMAGE=ghcr.io/toon-protocol/blossom
+export BLOSSOM_IMAGE_TAG="sha-$REMOTE"
+# Only a tag the registry says it lacks means "wait". Any other failure (registry out of reach, a
+# docker without `manifest`) is loud, or this would wait forever and report success.
+if ! inspect=$(docker manifest inspect "$IMAGE:$BLOSSOM_IMAGE_TAG" 2>&1 >/dev/null); then
+  if grep -qiE 'manifest unknown|no such manifest' <<<"$inspect"; then
+    echo "waiting: the image for ${REMOTE:0:7} is not published yet; the next run tries again."
+    exit 0
+  fi
+  echo "FAILED: could not ask the registry for the image for ${REMOTE:0:7}: $inspect" >&2
+  exit 1
+fi
+
 if ! docker compose "${COMPOSE[@]}" pull; then
-  echo "FAILED: 'docker compose pull' could not get the images for ${REMOTE:0:7} (its message is above)." >&2
+  echo "FAILED: 'docker compose pull' could not get the image for ${REMOTE:0:7} (its message is above)." >&2
   exit 1
 fi
 if ! docker compose "${COMPOSE[@]}" up -d; then

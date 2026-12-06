@@ -10,6 +10,10 @@
 #   * only a fast-forward is applied, never a merge or a reset;
 #   * after `up -d` the blob app must be running and accepting connections on its public port,
 #     or this exits non-zero so `systemctl status` and the journal show it;
+#   * it runs the image CI built for the commit it applies (`:sha-<commit>`), never `:release`,
+#     which may still be an older commit's: a merge lands here before CI has published its image.
+#     While that tag is not published yet, the run exits 0 without writing deploy/.applied, so the
+#     next run tries again;
 #   * a failed apply is retried on every run until it succeeds (deploy/.applied names the last
 #     commit that did).
 #
@@ -58,8 +62,17 @@ cd "$DEPLOY_DIR"
 set -a; . ./.env; set +a
 COMPOSE=(-f docker-compose.yml)
 
+# Pinned after .env is read, so nothing there can name another image. The tag is the checked-out
+# commit, which is the one being applied.
+IMAGE=ghcr.io/toon-protocol/blossom
+export BLOSSOM_IMAGE_TAG="sha-$(git rev-parse HEAD)"
+if ! docker manifest inspect "$IMAGE:$BLOSSOM_IMAGE_TAG" >/dev/null 2>&1; then
+  echo "waiting: $IMAGE:$BLOSSOM_IMAGE_TAG is not published yet (CI is still building it, or its registry is out of reach); the next run tries again."
+  exit 0
+fi
+
 if ! docker compose "${COMPOSE[@]}" pull; then
-  echo "FAILED: 'docker compose pull' could not get the images for ${REMOTE:0:7} (its message is above)." >&2
+  echo "FAILED: 'docker compose pull' could not get the image $BLOSSOM_IMAGE_TAG (its message is above)." >&2
   exit 1
 fi
 if ! docker compose "${COMPOSE[@]}" up -d; then

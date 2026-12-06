@@ -143,10 +143,12 @@ On the devnet host the blob app runs from a checkout at `/root/blossom`, behind 
 connector (the devnet's one connector, which carries the three routes) and the edge at
 `blossom.devnet.toonprotocol.dev`, which fronts the public port. `deploy/.env` there needs only
 `DOMAIN` and `STORAGE_CAP_BYTES`. `deploy/auto-apply.sh`, run every 5 minutes by
-`toon-auto-apply-blossom.timer`, fast-forwards to `main`, pulls and runs `docker compose -f
+`toon-auto-apply-blossom.timer`, fast-forwards to `main`, pulls the image CI built for that commit (`:sha-<commit>`, via
+`BLOSSOM_IMAGE_TAG`) and runs `docker compose -f
 docker-compose.yml up -d` (ignoring any `COMPOSE_FILE`), then checks that the app accepts
-connections on its public port. A merge here is live within one tick; a new `:release` image alone
-is picked up on the next merge.
+connections on its public port. A merge is live within one tick of its image being published: until then the run waits, writes
+nothing to `deploy/.applied` and tries again, so the host never keeps an older image under a newer
+commit.
 
 ## Build and release
 

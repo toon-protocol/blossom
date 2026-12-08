@@ -114,6 +114,7 @@ also gives the cost (about $13.40 per GiB per year and $0.28 per 100 MiB uploade
 | `TOON_BLOB_BACKING` (`--backing`) | `disk` | `disk` or `canister`. |
 | `TOON_BLOB_CANISTER_ID` (`--canister-id`) | none, needed with `canister` | The blob canister's id. |
 | `TOON_BLOB_IC_URL` (`--ic-url`) | none, needed with `canister` | The network address: `https://icp-api.io` for mainnet. Only a loopback address is trusted to state its own root key. |
+| `TOON_BLOB_IC_ROOT_KEY` (`--ic-root-key`) | none | The network's root key, DER-encoded, as hex: only for a local network that is not on loopback, such as a devnet's local IC in its own container. Trusted as given, never fetched. Leave it unset for mainnet. |
 | `TOON_BLOB_IC_IDENTITY_FILE` (`--ic-identity-file`) | none, needed with `canister` | Path of the PEM key file (secp256k1 or Ed25519) of the identity the canister permits. Always a mounted file, never a value in the environment. |
 | `TOON_BLOB_CANISTER_WRITE_DEADLINE_MS` (`--canister-write-deadline-ms`) | `3000` | How long a paid write may take, waiting for other writes included. Past it: `504` with `R00`, nothing recorded. |
 | `TOON_BLOB_CYCLES_WARNING_DAYS` (`--cycles-warning-days`) | `120` | A warning is logged at startup and after every sweep when the cycles balance covers fewer than this many days of holding the bytes held now: a 90-day freezing threshold plus 30 days to top up. The days are an estimate at a fixed storage rate. |

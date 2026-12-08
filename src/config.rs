@@ -248,6 +248,8 @@ impl Config {
             root_key: self
                 .ic_root_key
                 .as_deref()
+                // An empty value (a compose file's unset default) is no key.
+                .filter(|key| !key.trim().is_empty())
                 .map(|key| {
                     hex::decode(key.trim())
                         .map_err(|e| format!("TOON_BLOB_IC_ROOT_KEY: {key:?} is not hex: {e}"))

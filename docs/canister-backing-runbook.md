@@ -8,7 +8,8 @@ code, and moving a disk deployment over.
 
 **Every step here is done by hand, by the operator.** An agent never runs them: it never holds a
 controller key or a mainnet identity, and never buys or sends cycles (`CLAUDE.md`). The blob app
-itself never sends cycles either. It only reads the balance and warns.
+itself never sends cycles either. It only reads the balance and warns. The one exception is
+[A devnet on a local IC](#a-devnet-on-a-local-ic): no mainnet, no cycles bought.
 
 The settings are listed in the [README](../README.md#canister-backing).
 
@@ -397,3 +398,66 @@ The blob files stay on the volume under `/data/blobs`. Delete them by hand once 
 the command never does. Until the first new upload you can go back by removing `BACKING=canister` from `.env`:
 disk still holds everything. After that, going back loses the new blobs: nothing copies from the
 canister back to disk.
+
+## A devnet on a local IC
+
+A devnet keeps its blob canister on a local IC that runs beside the blob app, instead of on
+mainnet ([ADR 0006](adr/0006-a-devnets-blob-canister-runs-on-a-local-ic.md)). It runs the same
+canister code and the same backing, costs no cycles, and needs no mainnet identity, so an agent may
+do these steps (local network only, `CLAUDE.md`). The local IC is the `ic` service in
+`deploy/docker-compose.yml`, behind the `local-ic` profile.
+
+What it doesn't show: mainnet's write time (about 0.2 s locally against about 2 s), real cycle
+costs, and the mainnet root key. Every blob is in the `ic_state` volume: lose it and they are lost,
+as with the disk backing's volume. The local IC needs about 500 MB of memory at rest.
+
+You need `icp` (icp-cli) on your own machine and SSH access to the host.
+
+1. Add to `deploy/.env` and start the local IC alone:
+
+   ```sh
+   COMPOSE_PROFILES=local-ic
+   ```
+
+   ```sh
+   docker compose up -d ic
+   docker compose exec ic cat /app/status/status.json     # once it exists, the network is up
+   ```
+
+   Its `root_key` stays the same across restarts, because its state is on the volume.
+2. From your machine, open a tunnel to it, and keep it open for the next steps:
+
+   ```sh
+   ssh -N -L 4943:127.0.0.1:4943 root@<host>
+   ```
+
+3. Make the server's identity ([above](#make-the-servers-identity)) and note its principal.
+4. Create and install the canister on the local IC. The anonymous identity is funded there, and
+   it is the canister's controller. `ROOT_KEY` is the `root_key` from step 1:
+
+   ```sh
+   NET="-n http://127.0.0.1:4943 -k $ROOT_KEY"
+   icp cycles mint --cycles 100T $NET --identity anonymous
+   icp canister create --detached --cycles 50T $NET --identity anonymous   # prints CANISTER_ID
+   icp canister install $CANISTER_ID $NET --identity anonymous \
+     --wasm blob_canister.wasm --args '(principal "<server principal>")'
+   ```
+
+5. Add to `deploy/.env`, then follow [Move a disk deployment over](#move-a-disk-deployment-over)
+   from its step 2 (skip its `.env` lines: these replace them):
+
+   ```sh
+   BACKING=canister
+   CANISTER_ID=<canister id>
+   IC_URL=http://ic:4943
+   IC_ROOT_KEY=<root_key from step 1>
+   IC_IDENTITY_FILE=/root/ic-identity.pem
+   ```
+
+   The blob app checks the network's answers against `IC_ROOT_KEY` (`TOON_BLOB_IC_ROOT_KEY`); it
+   never asks a network that is not on loopback for its key.
+
+The canister's controller is the anonymous identity on that local network, so anyone who can reach
+the local IC can upgrade it or change the permitted identity. That is why its port is published on
+the host's loopback only. To upgrade the canister's code, open the tunnel and follow
+[Upgrade the canister's code](#upgrade-the-canisters-code) with `$NET --identity anonymous`.

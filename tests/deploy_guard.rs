@@ -39,15 +39,32 @@ fn strings(value: Option<&Yaml>) -> Vec<String> {
 }
 
 #[test]
-fn the_compose_file_runs_only_the_blob_app() {
+fn the_compose_file_runs_only_the_blob_app_unless_a_devnet_asks_for_its_local_ic() {
     let compose = yaml("docker-compose.yml");
-    let names: Vec<_> = compose["services"]
-        .as_mapping()
-        .unwrap()
-        .keys()
-        .filter_map(Yaml::as_str)
+    let services = compose["services"].as_mapping().unwrap();
+    let always: Vec<_> = services
+        .iter()
+        .filter(|(_, service)| service.get("profiles").is_none())
+        .filter_map(|(name, _)| name.as_str())
         .collect();
-    assert_eq!(names, ["blossom"]);
+    assert_eq!(always, ["blossom"]);
+    let names: Vec<_> = services.keys().filter_map(Yaml::as_str).collect();
+    assert_eq!(names, ["blossom", "ic"]);
+    assert_eq!(
+        strings(service(&compose, "ic").get("profiles")),
+        ["local-ic"]
+    );
+}
+
+#[test]
+fn the_local_ic_is_published_on_loopback_only_and_keeps_its_state_on_a_volume() {
+    let compose = yaml("docker-compose.yml");
+    let ic = service(&compose, "ic");
+    for port in strings(ic.get("ports")) {
+        assert!(port.starts_with("127.0.0.1:"), "{port}");
+    }
+    assert!(strings(ic.get("volumes")).contains(&"ic_state:/state".to_owned()));
+    assert!(compose["volumes"].get("ic_state").is_some());
 }
 
 #[test]
@@ -97,4 +114,13 @@ fn the_paid_paths_are_served_on_the_write_port() {
             "the write port no longer serves PUT {path}"
         );
     }
+}
+
+/// The canister backing calls the network over HTTPS from the image; without CA certificates the
+/// agent can't build its HTTP client and the app panics at startup.
+#[test]
+fn the_image_carries_the_ca_certificates() {
+    let dockerfile = repo_file("Dockerfile");
+    let runtime = dockerfile.rsplit("\nFROM ").next().unwrap();
+    assert!(runtime.contains("ca-certificates"), "{runtime}");
 }

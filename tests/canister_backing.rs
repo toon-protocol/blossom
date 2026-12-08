@@ -315,6 +315,16 @@ fn a_given_root_key_is_used_instead_of_asking_the_network() {
 }
 
 #[test]
+fn an_empty_root_key_is_no_key_and_the_local_network_is_asked_for_its_own() {
+    let Some(app) = canister_app(&["--ic-root-key", ""]) else {
+        return;
+    };
+    let body = b"kept with an empty root key setting";
+    let response = upload(&app, &Signer::random(), body);
+    assert_eq!(response.status(), 201, "{:?}", response.text());
+}
+
+#[test]
 fn a_root_key_that_is_not_hex_stops_startup_naming_the_setting() {
     if !canister_only() {
         return;

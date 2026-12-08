@@ -75,9 +75,10 @@ pub struct CanisterClient {
 }
 
 impl CanisterClient {
-    /// An agent for the canister in `settings`, with the identity read from its key file. A
-    /// loopback network address is a local network, whose root key is fetched from it; any other
-    /// address is checked against mainnet's built-in root key.
+    /// An agent for the canister in `settings`, with the identity read from its key file. A root
+    /// key the operator gives is trusted as given. Otherwise a loopback network address is a local
+    /// network, whose root key is fetched from it, and any other address is checked against
+    /// mainnet's built-in root key.
     ///
     /// # Errors
     /// Names the setting that is wrong, or says the network cannot be reached.
@@ -97,7 +98,9 @@ impl CanisterClient {
             .with_max_polling_time(SLOW_DEADLINE)
             .build()
             .map_err(|e| format!("TOON_BLOB_IC_URL: {e}"))?;
-        if is_loopback(&url) {
+        if let Some(key) = &settings.root_key {
+            agent.set_root_key(key.clone());
+        } else if is_loopback(&url) {
             tokio::time::timeout(SLOW_DEADLINE, agent.fetch_root_key())
                 .await
                 .map_err(|_| format!("the network at {url} did not answer"))?

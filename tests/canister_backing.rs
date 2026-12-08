@@ -291,6 +291,40 @@ fn an_identity_the_canister_does_not_permit_stops_startup() {
     );
 }
 
+#[test]
+fn a_given_root_key_is_used_instead_of_asking_the_network() {
+    if !canister_only() {
+        return;
+    }
+    let canister = Canister::start();
+    // A root key the network does not hold: every answer fails its check, so startup is refused.
+    let mut wrong = hex::decode(canister.root_key_hex()).unwrap();
+    let last = wrong.len() - 1;
+    wrong[last] ^= 1;
+    let extra = ["--ic-root-key".to_owned(), hex::encode(&wrong)];
+    refused_startup(&settings_without(&canister, "--ic-root-key", &extra));
+
+    // The network's own key: the app starts and keeps a blob.
+    let key = canister.root_key_hex();
+    let app = App::start_on(canister, &["--ic-root-key", &key]);
+    let signer = Signer::random();
+    let body = b"kept with a given root key";
+    let response = upload(&app, &signer, body);
+    assert_eq!(response.status(), 201, "{:?}", response.text());
+    assert!(app.canister().unwrap().holds(&sha256_hex(body)));
+}
+
+#[test]
+fn a_root_key_that_is_not_hex_stops_startup_naming_the_setting() {
+    if !canister_only() {
+        return;
+    }
+    let canister = Canister::start();
+    let extra = ["--ic-root-key".to_owned(), "not hex".to_owned()];
+    let stderr = refused_startup(&settings_without(&canister, "--ic-root-key", &extra));
+    assert!(stderr.contains("TOON_BLOB_IC_ROOT_KEY"), "{stderr}");
+}
+
 /// The largest blob one canister call carries.
 const ONE_CALL_CEILING: u64 = blossom::config::CANISTER_CALL_MAX_BLOB_BYTES;
 

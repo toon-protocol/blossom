@@ -226,6 +226,19 @@ impl App {
         std::env::var_os("BLOSSOM_TEST_IMAGE").is_some()
     }
 
+    /// An app on `canister`, with an open storage cap and `settings`.
+    pub fn start_on(canister: Canister, settings: &[&str]) -> Self {
+        let mut all = OPEN_CAP.to_vec();
+        all.extend_from_slice(settings);
+        Self::spawn_in(
+            tempfile::tempdir().unwrap(),
+            Some(Arc::new(canister)),
+            3600,
+            3600,
+            &all,
+        )
+    }
+
     fn spawn(retention_secs: u32, sweep_secs: u32, settings: &[&str]) -> Self {
         Self::spawn_in(
             tempfile::tempdir().unwrap(),

@@ -124,6 +124,15 @@ impl Canister {
         }
     }
 
+    /// The network's root key, DER-encoded, as hex.
+    pub fn root_key_hex(&self) -> String {
+        hex::encode(
+            self.pic
+                .root_key()
+                .expect("a PocketIC network with an NNS subnet has a root key"),
+        )
+    }
+
     /// The settings that point the app at this canister.
     pub fn settings(&self) -> Vec<String> {
         vec![

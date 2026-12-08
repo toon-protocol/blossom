@@ -10,8 +10,9 @@
 # The blob app keeps uploads off until it has a total storage cap, so it asks for one.
 #
 # Blobs are kept on the blob_data volume (the disk backing). To keep them in a blob canister
-# instead (the canister backing), follow docs/canister-backing-runbook.md: it uncomments the
-# lines marked `canister backing` below and sets CANISTER_ID and IC_IDENTITY_FILE in .env.
+# instead (the canister backing), follow docs/canister-backing-runbook.md: it sets BACKING=canister,
+# CANISTER_ID and IC_IDENTITY_FILE in .env. Nothing in this file changes, so a host that runs
+# deploy/auto-apply.sh keeps a clean checkout.
 
 name: blossom
 
@@ -21,30 +22,52 @@ services:
     environment:
       TOON_BLOB_PUBLIC_URL: https://${DOMAIN:?set DOMAIN to the public host}
       TOON_BLOB_STORAGE_CAP_BYTES: ${STORAGE_CAP_BYTES:?set STORAGE_CAP_BYTES to the total bytes of blobs to keep}
-      # canister backing: the write deadline and warning days show their defaults; the warning
-      # level is optional and has none. README.md lists every setting.
-      # TOON_BLOB_BACKING: canister
-      # TOON_BLOB_CANISTER_ID: ${CANISTER_ID:?set CANISTER_ID to the blob canister's id}
-      # TOON_BLOB_IC_URL: https://icp-api.io
-      # TOON_BLOB_IC_IDENTITY_FILE: /run/secrets/ic-identity.pem
-      # TOON_BLOB_CANISTER_WRITE_DEADLINE_MS: 3000
-      # TOON_BLOB_CYCLES_WARNING_DAYS: 120
+      # canister backing, set from .env. With BACKING unset the app keeps blobs on disk and
+      # ignores the rest. README.md lists every setting.
+      TOON_BLOB_BACKING: ${BACKING:-disk}
+      TOON_BLOB_CANISTER_ID: ${CANISTER_ID:-}
+      TOON_BLOB_IC_URL: ${IC_URL:-https://icp-api.io}
+      TOON_BLOB_IC_ROOT_KEY: ${IC_ROOT_KEY:-}
+      TOON_BLOB_IC_IDENTITY_FILE: /run/secrets/ic-identity.pem
+      TOON_BLOB_CANISTER_WRITE_DEADLINE_MS: ${CANISTER_WRITE_DEADLINE_MS:-3000}
+      TOON_BLOB_CYCLES_WARNING_DAYS: ${CYCLES_WARNING_DAYS:-120}
+      # The warning level is optional and has no default: uncomment to set one.
       # TOON_BLOB_CYCLES_WARNING_LEVEL: ${CYCLES_WARNING_LEVEL:?set a fixed level in cycles, or drop this line}
     expose: ['3000', '3001']
     volumes:
       - blob_data:/data
       # canister backing: the identity key file, mounted read-only. The key is never put in the
       # environment or the image. The app runs as uid 10001, which must be able to read it.
-      # - ${IC_IDENTITY_FILE:?set IC_IDENTITY_FILE to the key file's path on the host}:/run/secrets/ic-identity.pem:ro
+      # With IC_IDENTITY_FILE unset, /dev/null is mounted and never read.
+      - ${IC_IDENTITY_FILE:-/dev/null}:/run/secrets/ic-identity.pem:ro
     networks:
       # Adding a `networks:` key replaces the implicit default network, so keep it.
       default: {}
       edge-blossom:
         aliases: [blossom]
+    depends_on:
+      ic: {condition: service_started, required: false}
+    restart: unless-stopped
+
+  # A local IC for the canister backing on a devnet, started only with COMPOSE_PROFILES=local-ic
+  # in .env (docs/canister-backing-runbook.md, "A devnet on a local IC"). Its state, and so every
+  # blob in its canister, is on the ic_state volume. Never for production: production's canister
+  # is on mainnet.
+  ic:
+    image: ghcr.io/dfinity/icp-cli-network-launcher@sha256:8b45d12cc728cbf81655e3cc9e780fe9125da740350924ca776ff42387efaa6f
+    profiles: [local-ic]
+    # The gateway answers only the names it is told: `ic` is how the blob app reaches it.
+    command: ['--state-dir', '/state', '--domain', 'ic']
+    expose: ['4943']
+    # Loopback only: the operator reaches it through an SSH tunnel to install the canister.
+    ports: ['127.0.0.1:${LOCAL_IC_PORT:-4943}:4943']
+    volumes:
+      - ic_state:/state
     restart: unless-stopped
 
 volumes:
   blob_data:
+  ic_state:
 
 networks:
   edge-blossom:

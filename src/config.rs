@@ -44,6 +44,8 @@ pub struct CanisterSettings {
     pub canister_id: String,
     pub ic_url: String,
     pub identity_file: PathBuf,
+    /// The network's root key, DER-encoded, when the operator gives it: used as is, never fetched.
+    pub root_key: Option<Vec<u8>>,
     pub write_deadline: std::time::Duration,
 }
 
@@ -130,6 +132,12 @@ pub struct Config {
     /// backing. The key is always a file the operator mounts, never a value in the environment.
     #[arg(long, env = "TOON_BLOB_IC_IDENTITY_FILE")]
     pub ic_identity_file: Option<PathBuf>,
+
+    /// The network's root key, DER-encoded, as hex, for the canister backing on a local network
+    /// that is not on loopback (a devnet's local network in its own container). When set it is
+    /// trusted as given and never fetched. Leave it unset for mainnet.
+    #[arg(long, env = "TOON_BLOB_IC_ROOT_KEY")]
+    pub ic_root_key: Option<String>,
 
     /// How long a paid write may wait for the canister to confirm it, in milliseconds. It must
     /// stay well inside the connector's packet deadline: past it the request is refused with `R00`
@@ -237,6 +245,16 @@ impl Config {
                 .ic_identity_file
                 .clone()
                 .ok_or_else(|| missing("TOON_BLOB_IC_IDENTITY_FILE"))?,
+            root_key: self
+                .ic_root_key
+                .as_deref()
+                // An empty value (a compose file's unset default) is no key.
+                .filter(|key| !key.trim().is_empty())
+                .map(|key| {
+                    hex::decode(key.trim())
+                        .map_err(|e| format!("TOON_BLOB_IC_ROOT_KEY: {key:?} is not hex: {e}"))
+                })
+                .transpose()?,
             write_deadline: std::time::Duration::from_millis(self.canister_write_deadline_ms),
         };
         for (name, limit) in [

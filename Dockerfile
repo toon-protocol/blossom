@@ -5,6 +5,10 @@ COPY src ./src
 RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
+# The canister backing reaches the network over HTTPS: without the CA certificates the agent
+# can't build its client and the app panics at startup.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10001 --create-home blossom && mkdir /data && chown blossom /data
 COPY --from=build /src/target/release/blossom /usr/local/bin/blossom
 USER blossom

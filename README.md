@@ -142,8 +142,10 @@ to turn them on.
 
 On the devnet host the blob app runs from a checkout at `/root/blossom`, behind the relay's
 connector (the devnet's one connector, which carries the three routes) and the edge at
-`blossom.devnet.toonprotocol.dev`, which fronts the public port. `deploy/.env` there needs only
-`DOMAIN` and `STORAGE_CAP_BYTES`. `deploy/auto-apply.sh`, run every 5 minutes by
+`blossom.devnet.toonprotocol.dev`, which fronts the public port. `deploy/.env` there holds
+`DOMAIN`, `STORAGE_CAP_BYTES` (200 MB) and the canister backing's `BACKING`, `CANISTER_ID` and
+`IC_IDENTITY_FILE`: the devnet keeps its blobs in canister `pxq2b-naaaa-aaaab-qhsha-cai` on a
+13-node mainnet subnet ([ADR 0007](docs/adr/0007-the-devnets-blob-canister-is-on-a-13-node-mainnet-subnet.md)). `deploy/auto-apply.sh`, run every 5 minutes by
 `toon-auto-apply-blossom.timer`, fast-forwards to `main`, pulls and runs `docker compose -f
 docker-compose.yml up -d` (ignoring any `COMPOSE_FILE`), then checks that the app accepts
 connections on its public port. A merge here is live within one tick; a new `:release` image alone

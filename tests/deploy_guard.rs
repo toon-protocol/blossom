@@ -124,3 +124,252 @@ fn the_image_carries_the_ca_certificates() {
     let runtime = dockerfile.rsplit("\nFROM ").next().unwrap();
     assert!(runtime.contains("ca-certificates"), "{runtime}");
 }
+
+/// deploy/auto-apply.sh run against a throwaway checkout: a local bare `origin`, and a stub
+/// `docker` on PATH that logs each call and answers `manifest inspect` as told. Real git, no
+/// Docker. The checkout runs commit `applied` and `origin/main` is one merge ahead.
+struct Host {
+    dir: PathBuf,
+    applied: String,
+    merged: String,
+}
+
+impl Host {
+    fn checkout(&self) -> PathBuf {
+        self.dir.join("checkout")
+    }
+
+    fn git(&self, args: &[&str], env: &[(&str, &str)]) -> String {
+        git_in(&self.checkout(), args, env)
+    }
+
+    fn head(&self) -> String {
+        self.git(&["rev-parse", "HEAD"], &[])
+    }
+
+    fn applied_file(&self) -> String {
+        fs::read_to_string(self.checkout().join("deploy/.applied"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    fn docker_calls(&self) -> String {
+        fs::read_to_string(self.dir.join("docker.log")).unwrap_or_default()
+    }
+
+    /// One tick of the timer, with the merge's image published or not.
+    fn tick(&self, image_published: bool) -> std::process::Output {
+        let path = format!(
+            "{}:{}",
+            self.dir.join("bin").display(),
+            std::env::var("PATH").unwrap()
+        );
+        std::process::Command::new("bash")
+            .arg(self.checkout().join("deploy/auto-apply.sh"))
+            .envs(isolated_git())
+            .env("PATH", path)
+            .env("TOON_AUTOAPPLY_LOCK", self.dir.join("lock"))
+            .env("STUB_LOG", self.dir.join("docker.log"))
+            .env("MANIFEST_EXIT", if image_published { "0" } else { "1" })
+            .output()
+            .unwrap()
+    }
+}
+
+fn isolated_git() -> [(&'static str, &'static str); 6] {
+    [
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@example.com"),
+        ("GIT_COMMITTER_NAME", "t"),
+        ("GIT_COMMITTER_EMAIL", "t@example.com"),
+    ]
+}
+
+fn git_in(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .envs(isolated_git())
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// `merged_at` is the merge's committer date, as git reads it (e.g. "@1700000000 +0000").
+fn host(name: &str, merged_at: Option<&str>) -> Host {
+    let dir =
+        std::env::temp_dir().join(format!("blossom-auto-apply-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let checkout = dir.join("checkout");
+    fs::create_dir_all(checkout.join("deploy")).unwrap();
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    git_in(
+        &dir,
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+        &[],
+    );
+    git_in(&checkout, &["init", "-q", "-b", "main"], &[]);
+    git_in(
+        &checkout,
+        &["remote", "add", "origin", "../origin.git"],
+        &[],
+    );
+    for file in ["auto-apply.sh", "docker-compose.yml"] {
+        fs::write(
+            checkout.join("deploy").join(file),
+            repo_file(&format!("deploy/{file}")),
+        )
+        .unwrap();
+    }
+    // Untracked, as on the host. IMAGE_TAG here must not unpin the image.
+    fs::write(
+        checkout.join(".gitignore"),
+        "deploy/.env\ndeploy/.applied\n",
+    )
+    .unwrap();
+    fs::write(
+        checkout.join("deploy/.env"),
+        "DOMAIN=blobs.example.com\nSTORAGE_CAP_BYTES=1000\nIMAGE_TAG=release\n",
+    )
+    .unwrap();
+    // Logs every call; `manifest inspect` answers MANIFEST_EXIT, everything else succeeds.
+    let stub = dir.join("bin/docker");
+    fs::write(
+        &stub,
+        "#!/usr/bin/env bash\n\
+         echo \"$* IMAGE_TAG=${IMAGE_TAG:-}\" >> \"$STUB_LOG\"\n\
+         [ \"$1\" = manifest ] && exit \"$MANIFEST_EXIT\"\n\
+         exit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    git_in(&checkout, &["add", "-A"], &[]);
+    git_in(&checkout, &["commit", "-qm", "applied"], &[]);
+    let applied = git_in(&checkout, &["rev-parse", "HEAD"], &[]);
+    let date_env: Vec<(&str, &str)> = merged_at
+        .map(|d| vec![("GIT_COMMITTER_DATE", d)])
+        .unwrap_or_default();
+    git_in(
+        &checkout,
+        &["commit", "-q", "--allow-empty", "-m", "merged"],
+        &date_env,
+    );
+    let merged = git_in(&checkout, &["rev-parse", "HEAD"], &[]);
+    git_in(&checkout, &["push", "-q", "origin", "main"], &[]);
+    git_in(&checkout, &["reset", "-q", "--hard", &applied], &[]);
+    fs::write(checkout.join("deploy/.applied"), format!("{applied}\n")).unwrap();
+    Host {
+        dir,
+        applied,
+        merged,
+    }
+}
+
+/// CI publishes the merge's image minutes after the merge. Until then a tick must not apply the
+/// merge with the previous `:release` and mark it applied: it waits, changing nothing.
+#[test]
+fn auto_apply_waits_for_the_image_built_from_the_merge() {
+    let host = host("waits", None);
+    let out = host.tick(false);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout.contains(&format!(
+            "waiting for ghcr.io/toon-protocol/blossom:sha-{}",
+            host.merged
+        )),
+        "{stdout}"
+    );
+    assert_eq!(
+        host.head(),
+        host.applied,
+        "fast-forwarded without the image"
+    );
+    assert_eq!(host.applied_file(), host.applied);
+    assert!(
+        !host.docker_calls().contains("compose"),
+        "{}",
+        host.docker_calls()
+    );
+    let _ = fs::remove_dir_all(&host.dir);
+}
+
+/// A red or skipped CI run never publishes. That must not wedge the host silently.
+#[test]
+fn auto_apply_fails_loudly_when_the_image_never_comes() {
+    let two_hours_ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 2 * 3600;
+    let host = host("stale", Some(&format!("@{two_hours_ago} +0000")));
+    let out = host.tick(false);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("FAILED"),
+        "{out:?}"
+    );
+    assert_eq!(host.head(), host.applied);
+    assert_eq!(host.applied_file(), host.applied);
+    let _ = fs::remove_dir_all(&host.dir);
+}
+
+/// Once the image exists, the tick applies the merge with exactly that image, whatever `.env` says.
+#[test]
+fn auto_apply_pins_the_image_built_from_the_commit_it_applies() {
+    let host = host("pins", None);
+    let out = host.tick(true);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(host.head(), host.merged);
+    assert_eq!(host.applied_file(), host.merged);
+    let calls = host.docker_calls();
+    let pinned = format!("IMAGE_TAG=sha-{}", host.merged);
+    for call in [
+        "compose -f docker-compose.yml pull",
+        "compose -f docker-compose.yml up -d",
+    ] {
+        assert!(
+            calls
+                .lines()
+                .any(|l| l.starts_with(call) && l.ends_with(&pinned)),
+            "{call} not run with {pinned}:\n{calls}"
+        );
+    }
+    let _ = fs::remove_dir_all(&host.dir);
+}
+
+#[test]
+fn the_compose_file_takes_the_image_tag_auto_apply_pins() {
+    let compose = yaml("docker-compose.yml");
+    assert_eq!(
+        service(&compose, "blossom")["image"].as_str(),
+        Some("ghcr.io/toon-protocol/blossom:${IMAGE_TAG:-release}")
+    );
+}
+
+/// auto-apply waits for `:sha-<commit>` of main's head, so CI must publish that tag for every
+/// green push to main, docs-only ones included, or a docs merge would leave it waiting.
+#[test]
+fn ci_publishes_a_sha_tag_for_every_push_to_main() {
+    let ci: Yaml =
+        serde_yaml_ng::from_str(&repo_file(".github/workflows/ci.yml")).expect("valid YAML");
+    let push = &ci["on"]["push"];
+    assert!(
+        push.get("paths").is_none() && push.get("paths-ignore").is_none(),
+        "{push:?}"
+    );
+    let publish = &ci["jobs"]["publish"];
+    let steps = publish["steps"].as_sequence().unwrap();
+    let script = steps
+        .iter()
+        .filter_map(|s| s.get("run").and_then(Yaml::as_str))
+        .find(|run| run.contains("docker push"))
+        .expect("a publish step that pushes");
+    assert!(script.contains("tags=(\"sha-$GITHUB_SHA\")"), "{script}");
+}

@@ -401,8 +401,10 @@ canister back to disk.
 
 ## A devnet on a local IC
 
-A devnet keeps its blob canister on a local IC that runs beside the blob app, instead of on
-mainnet ([ADR 0006](adr/0006-a-devnets-blob-canister-runs-on-a-local-ic.md)). It runs the same
+A devnet can keep its blob canister on a local IC that runs beside the blob app, instead of on
+mainnet ([ADR 0006](adr/0006-a-devnets-blob-canister-runs-on-a-local-ic.md)). The TOON devnet
+doesn't: its canister is on a 13-node mainnet subnet
+([ADR 0007](adr/0007-the-devnets-blob-canister-is-on-a-13-node-mainnet-subnet.md)). It runs the same
 canister code and the same backing, costs no cycles, and needs no mainnet identity, so an agent may
 do these steps (local network only, `CLAUDE.md`). The local IC is the `ic` service in
 `deploy/docker-compose.yml`, behind the `local-ic` profile.

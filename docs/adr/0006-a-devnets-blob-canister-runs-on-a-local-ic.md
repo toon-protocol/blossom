@@ -1,5 +1,7 @@
 # A devnet's blob canister runs on a local IC
 
+Superseded for the devnet by [ADR 0007](0007-the-devnets-blob-canister-is-on-a-13-node-mainnet-subnet.md).
+
 The devnet keeps its blobs in a blob canister on a local IC that runs beside the blob app (the `ic`
 service in `deploy/docker-compose.yml`, behind the `local-ic` profile), not on mainnet. Mainnet
 gets its canister when production is deployed there, all at once.

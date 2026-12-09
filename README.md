@@ -142,8 +142,10 @@ to turn them on.
 
 On the devnet host the blob app runs from a checkout at `/root/blossom`, behind the relay's
 connector (the devnet's one connector, which carries the three routes) and the edge at
-`blossom.devnet.toonprotocol.dev`, which fronts the public port. `deploy/.env` there needs only
-`DOMAIN` and `STORAGE_CAP_BYTES`. `deploy/auto-apply.sh`, run every 5 minutes by
+`blossom.devnet.toonprotocol.dev`, which fronts the public port. `deploy/.env` there holds
+`DOMAIN`, `STORAGE_CAP_BYTES` (200 MB) and the canister backing's `BACKING`, `CANISTER_ID` and
+`IC_IDENTITY_FILE`: the devnet keeps its blobs in canister `pxq2b-naaaa-aaaab-qhsha-cai` on a
+13-node mainnet subnet ([ADR 0007](docs/adr/0007-the-devnets-blob-canister-is-on-a-13-node-mainnet-subnet.md)). `deploy/auto-apply.sh`, run every 5 minutes by
 `toon-auto-apply-blossom.timer`, applies `main`'s head with the image CI built from that commit,
 `:sha-<commit>`, never whatever `:release` is at the time. Until CI has published that image the
 script logs that it is waiting and changes nothing; once it exists, the script fast-forwards, pulls

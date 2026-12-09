@@ -10,6 +10,10 @@
 #   * only a fast-forward is applied, never a merge or a reset;
 #   * after `up -d` the blob app must be running and accepting connections on its public port,
 #     or this exits non-zero so `systemctl status` and the journal show it;
+#   * a commit is applied only with the image CI built from it (`:sha-<commit>`), never with
+#     whatever `:release` happens to be: CI publishes several minutes after a merge, so until that
+#     image exists this waits, touching nothing, and tries again next run. If it is still missing
+#     IMAGE_WAIT_MINUTES after the merge (a red or skipped CI run), each run logs FAILED;
 #   * a failed apply is retried on every run until it succeeds (deploy/.applied names the last
 #     commit that did).
 #
@@ -45,7 +49,29 @@ APPLIED=$(cat "$APPLIED_FILE" 2>/dev/null || true)
 
 if [ "$LOCAL" = "$REMOTE" ] && [ "$LOCAL" = "$APPLIED" ]; then
   exit 0
-elif [ "$LOCAL" != "$REMOTE" ]; then
+fi
+
+# The image CI built from REMOTE. CI's publish job pushes `:sha-<commit>` for every green push to
+# main, docs-only ones too (ci.yml has no path filter), so every commit on main gets one. Checked
+# before the fast-forward, so a host still waiting keeps the checkout and the app it already runs.
+IMAGE_TAG="sha-$REMOTE"
+IMAGE="ghcr.io/toon-protocol/blossom:$IMAGE_TAG"
+IMAGE_WAIT_MINUTES=${IMAGE_WAIT_MINUTES:-30}
+if ! docker manifest inspect "$IMAGE" >/dev/null 2>&1; then
+  waited=$(( ($(date +%s) - $(git log -1 --format=%ct "$REMOTE")) / 60 ))
+  if [ "$waited" -ge "$IMAGE_WAIT_MINUTES" ]; then
+    echo "FAILED: ${REMOTE:0:7} was merged ${waited} min ago and CI has not published $IMAGE." >&2
+    echo "Check main's ci run for that commit (a red or skipped publish job never pushes the image)," >&2
+    echo "or whether this host can reach ghcr.io (docker manifest inspect $IMAGE)." >&2
+    echo "Still on ${LOCAL:0:7}; this retries every run, and the next green merge supersedes it." >&2
+    exit 1
+  fi
+  echo "waiting for $IMAGE (CI publishes it after the merge; ${waited} min so far)." \
+    "Still on ${LOCAL:0:7}; trying again next run."
+  exit 0
+fi
+
+if [ "$LOCAL" != "$REMOTE" ]; then
   echo "applying ${LOCAL:0:7} -> ${REMOTE:0:7}"
   git merge --ff-only origin/main
 else
@@ -56,6 +82,8 @@ cd "$DEPLOY_DIR"
 [ -f .env ] || { echo "FAILED: $DEPLOY_DIR/.env is missing (DOMAIN, STORAGE_CAP_BYTES)." >&2; exit 1; }
 
 set -a; . ./.env; set +a
+# Set again after .env is read, so nothing there can unpin it. docker-compose.yml reads it.
+export IMAGE_TAG="sha-$REMOTE"
 COMPOSE=(-f docker-compose.yml)
 
 if ! docker compose "${COMPOSE[@]}" pull; then

@@ -146,10 +146,13 @@ connector (the devnet's one connector, which carries the three routes) and the e
 `DOMAIN`, `STORAGE_CAP_BYTES` (200 MB) and the canister backing's `BACKING`, `CANISTER_ID` and
 `IC_IDENTITY_FILE`: the devnet keeps its blobs in canister `pxq2b-naaaa-aaaab-qhsha-cai` on a
 13-node mainnet subnet ([ADR 0007](docs/adr/0007-the-devnets-blob-canister-is-on-a-13-node-mainnet-subnet.md)). `deploy/auto-apply.sh`, run every 5 minutes by
-`toon-auto-apply-blossom.timer`, fast-forwards to `main`, pulls and runs `docker compose -f
-docker-compose.yml up -d` (ignoring any `COMPOSE_FILE`), then checks that the app accepts
-connections on its public port. A merge here is live within one tick; a new `:release` image alone
-is picked up on the next merge.
+`toon-auto-apply-blossom.timer`, applies `main`'s head with the image CI built from that commit,
+`:sha-<commit>`, never whatever `:release` is at the time. Until CI has published that image the
+script logs that it is waiting and changes nothing; once it exists, the script fast-forwards, pulls
+it and runs `docker compose -f docker-compose.yml up -d` (ignoring any `COMPOSE_FILE`), then checks
+that the app accepts connections on its public port. A merge is live a tick or two after its CI run
+goes green. If the image is still missing 30 minutes after the merge (a red or skipped CI run), each
+tick logs a `FAILED` line and exits non-zero until it appears or a later merge's image does.
 
 ## Build and release
 
